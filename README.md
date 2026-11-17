@@ -52,10 +52,15 @@ Every frame is checked for RTU integrity, unit, and function correlation
 before an optional caller-supplied
 `RTUPrivateFunctionResponseClassifier` marks it `Continue` or `Terminal`;
 without a classifier the first correlated frame is terminal. A correlated
-exception is terminal evidence without fencing. Write faults, timeouts,
-cancellation (including cancellation observed after the last frame, such as
-during classification), malformed, CRC-failed, or mismatched frames,
-classifier errors or panics, and exceeding `MaxResponses` fence the
+exception is terminal evidence without fencing. A complete CRC-valid frame
+addressed to another unit is retained in arrival order and skipped; the
+exchange keeps waiting and does not fence. Before the write, the exchange
+reads a frame that is already complete and addressed to another unit. That
+read does not wait for a frame when the bus is quiet, and it does not consume
+a frame addressed to this unit. Write faults, timeouts, cancellation
+(including cancellation observed after the last frame, such as during
+classification), malformed frames, CRC failures, a function mismatch for this
+unit, classifier errors or panics, and exceeding `MaxResponses` fence the
 generation. `RTUPrivateFunctionEvidence` retains the request ADU and every
 received frame, including a partial or failing final frame, and is current
 only for a successful exchange in the current unfenced generation.

@@ -60,7 +60,7 @@
     "tcp_scheduler.go": "b76228b8630e2704820806239082318cce8a0056471e4f11769ac8492a83dc0a",
     "tcp_transport.go": "f70990b894007534164f46abb508ccc0b2d34bbd7f6c548baa9af0a12a8fcdfb",
     "rtu_production.go": "413f439807fc579a908adcb69d0bbe192aae21ba872c087fcb2759b12bb04bca",
-    "rtu_production_private.go": "959b6cb6ebf2493dd3e85b6cb0dd4954adb973d4b06a74220797f72db99d3660"
+    "rtu_production_private.go": "6f841955f25fa757651371bdbae039e97b342501ecdbd14010bddb03bc5776d3"
   },
   "trusted_go_tool_sha256": {
     "scripts/acceptance_evidence/doc.go": "782265598efd135fec2ca6b2bbd3c3dccae77383e51992f15b9d134b4cf989d3",

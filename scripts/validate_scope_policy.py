@@ -21,6 +21,7 @@ EXPECTED_POLICY = {
         "doc.go",
         "private_function.go",
         "pdu.go",
+        "rtu_activation_echo.go",
         "rtu_adu.go",
         "rtu_capability.go",
         "rtu_endpoint.go",
@@ -47,18 +48,13 @@ EXPECTED_POLICY = {
         "tcp_transport.go",
     ],
     "allowed_product_go_sha256": {
-        "device_id.go": (
-            "ba30fd0cc2c6957f439e4d0acea5563522ff544a960cbb2785e0779a83360774"
-        ),
-        "doc.go": (
-            "eda8957599a7c09e63fc561c4f18df1b94745fe56e47f365d8c643f67c6dabc1"
-        ),
-        "private_function.go": (
-            "d514d4065fbbe3a8fc5f0f83f7f623e59a045c07526a610a4e96249ae1892919"
-        ),
+        "device_id.go": "ba30fd0cc2c6957f439e4d0acea5563522ff544a960cbb2785e0779a83360774",
+        "doc.go": "eda8957599a7c09e63fc561c4f18df1b94745fe56e47f365d8c643f67c6dabc1",
+        "private_function.go": "d514d4065fbbe3a8fc5f0f83f7f623e59a045c07526a610a4e96249ae1892919",
         "pdu.go": (
             "b40f22702a31d72e99af0a113525813e71782db96bd7968c413fd63b7b10fc44"
         ),
+        "rtu_activation_echo.go": "697f15e1bbca00791712534b3729f77c84c38e5bdc573eb03b112d44e34b3af2",
         "rtu_adu.go": (
             "2aede649a154c135a1da2c3b78f9a6fad2c6c814db6fb56c31efdbdb61b79001"
         ),
@@ -161,6 +157,10 @@ EXPECTED_POLICY = {
             "function_code": 43,
             "mei_type": 14,
             "name": "read_device_identification",
+        },
+        {
+            "name": "opt_in_activation_echo",
+            "description": "opaque bytes equal to a caller-configured greeting, written only after admission",
         },
     ],
     "allowed_project_import_prefixes": [

@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The production endpoint can opt into an activation echo. The caller supplies
+  opaque greeting, confirmation, and refusal sequences, an upstream admission,
+  and bounds for echoes, host-side turnaround, window, and capture. The zero
+  configuration transmits nothing. The only bytes written are exact copies of
+  the greeting, and only after admission. Evidence offsets and durations are
+  host-side, not wire timing.
 - A private-function exchange skips a complete CRC-valid frame addressed to
   another unit, including one already buffered before the request is written,
   and keeps waiting. Malformed frames, CRC failures, and a function mismatch

@@ -20,7 +20,7 @@ discovery, vendor selection, operation admission, or hardware-qualified claim.
 `OpenRTUProductionEndpoint` is the separate opt-in production-path root for
 already-admitted FC03/FC04 reads. It owns one configured stream, one in-flight
 exchange, immutable request/response ADU evidence, generation fencing, and
-currentness. It accepts no profile, vendor codec, scan, broadcast, write, or
+currentness. It accepts no profile, vendor codec, scan, broadcast, Modbus write, or
 unqualified operation. Its public contract is
 [`docs-modbus#146`](https://github.com/Project-Helianthus/helianthus-docs-modbus/issues/146),
 merged at `35151979c8561d5dc4215030899277aec36d2f9f`; offline validation is
@@ -71,6 +71,21 @@ no meaning to function codes or payloads: the request payload, the number and
 order of frames an operation produces, which frame is terminal, and whether
 the operation is read-only are facts the selected codec and its admission
 supply.
+
+`ExchangeActivationEcho` is a separate opt-in on that endpoint. The caller
+supplies opaque greeting, confirmation, and refusal sequences, an upstream
+admission consulted before each echo, and bounds for the number of echoes,
+the host-side turnaround, the window, and retained capture. Every field is
+required. The zero configuration is invalid and transmits nothing. The only
+bytes written are exact copies of the configured greeting, each in one write
+after the whole greeting has been received and admission approves. A
+host-side turnaround over the budget is not written. Bytes that are not one
+of those sequences are kept as bounded evidence and are not answered. A
+looped-back copy of the endpoint's own transmission is not a new greeting.
+Receipt offsets, turnaround, and write duration are host-side values, not
+wire timing, and no duration is a device fact. The exchange shares the read
+path's single in-flight slot, generation, and fence, and it transmits nothing
+else.
 
 `NewTCPEndpoint` is the single public construction root for the current
 read-only FC03/FC04 and FC2B/MEI type 0x0E runtime. It owns the connection

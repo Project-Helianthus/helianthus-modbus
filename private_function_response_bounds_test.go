@@ -130,7 +130,6 @@ func TestPrivateResponseBoundsSizes(t *testing.T) {
 		{"maximum", responseBoundsFrame(1, 0x64, 252), "", "", 257},
 		{"below_minimum", short, "rtu_adu_length", ErrorMalformedResponse, 4},
 		{"above_maximum", responseBoundsFrame(1, 0x64, 253), "rtu_buffer", ErrorInvalidRange, 257},
-		{"wrong_unit", responseBoundsFrame(2, 0x64, 1), "unit_id", ErrorMalformedResponse, 6},
 		{"wrong_function", responseBoundsFrame(1, 0x65, 1), "function_mismatch", ErrorMalformedResponse, 6},
 	}
 	for _, tc := range cases {

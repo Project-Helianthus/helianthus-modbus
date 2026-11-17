@@ -124,7 +124,6 @@ func TestK18MalformedBinaryExchangeRetainsDetachedPartialEvidence(t *testing.T) 
 		frame []byte
 	}{
 		{"wrong_function", privateProductionFrame(t, 1, 0x65, []byte{0, 0xff})},
-		{"wrong_unit", privateProductionFrame(t, 2, 0x64, []byte{0, 0xff})},
 		{"foreign_exception", privateProductionFrame(t, 1, 0xe5, []byte{4})},
 		{"exception_length", privateProductionFrame(t, 1, 0xe4, []byte{4, 0})},
 		{"crc", crc},

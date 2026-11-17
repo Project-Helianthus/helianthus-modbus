@@ -210,7 +210,7 @@
       "category": "production",
       "symbol": "RTUProductionEndpoint.ExchangePrivateFunction",
       "metric": "function_lines",
-      "count": 105
+      "count": 117
     },
     {
       "path": "rtu_session.go",

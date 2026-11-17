@@ -69,7 +69,7 @@ EXPECTED_POLICY = {
             "01697f4ec36f6d556f30dc95a18189397c408cd7d5cbffb0e2876dc8445737b3"
         ),
         "rtu_production.go": "413f439807fc579a908adcb69d0bbe192aae21ba872c087fcb2759b12bb04bca",
-        "rtu_production_private.go": "959b6cb6ebf2493dd3e85b6cb0dd4954adb973d4b06a74220797f72db99d3660",
+        "rtu_production_private.go": "6f841955f25fa757651371bdbae039e97b342501ecdbd14010bddb03bc5776d3",
         "rtu_serial.go": "eac149dac75658e6f3a9816fbdd17f2e426b54510e355d3c4e032e1176cd878b",
         "rtu_serial_linux.go": "f825932f6683a473f5c7177c687e5510746aae30778b595448edc8c617321f0a",
         "rtu_serial_stub.go": "98a471cd37831225e9c34bd8bf315fdad831637282265df3e75db69aab9b1649",

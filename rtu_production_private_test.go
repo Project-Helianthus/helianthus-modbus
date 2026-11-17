@@ -16,16 +16,25 @@ import (
 // the monotonic offset by 10 ms (more than t3.5 at 9600 baud), and only then
 // exposes the following segment.
 type privateProductionStream struct {
-	mu       sync.Mutex
-	segments [][]byte
-	offset   time.Duration
-	writes   [][]byte
-	short    bool
+	mu            sync.Mutex
+	segments      [][]byte
+	offset        time.Duration
+	writes        [][]byte
+	queuedAtWrite [][]byte
+	short         bool
 }
 
 func (s *privateProductionStream) WriteRTU(_ context.Context, b []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	queued := make([][]byte, 0, len(s.segments))
+	for _, segment := range s.segments {
+		if len(segment) == 0 {
+			continue
+		}
+		queued = append(queued, cloneBytes(segment))
+	}
+	s.queuedAtWrite = queued
 	s.writes = append(s.writes, cloneBytes(b))
 	if s.short {
 		return 1, nil
@@ -344,9 +353,11 @@ func TestRTUProductionPrivateFunctionMalformedAndCRCFramesRemainTerminalEvidence
 	request := privateProductionRequest(t, privateProductionCode, privateProductionPayload)
 	badCRC := privateProductionFrame(t, 1, privateProductionCode, []byte{0x01})
 	badCRC[len(badCRC)-1] ^= 0xff
+	foreignCRC := privateProductionFrame(t, 2, privateProductionCode, []byte{0x01})
+	foreignCRC[len(foreignCRC)-1] ^= 0xff
 	cases := map[string][]byte{
 		"crc":                badCRC,
-		"unit mismatch":      privateProductionFrame(t, 2, privateProductionCode, []byte{0x01}),
+		"foreign crc":        foreignCRC,
 		"function mismatch":  privateProductionFrame(t, 1, 0x65, []byte{0x01}),
 		"exception length":   privateProductionFrame(t, 1, privateProductionCode|0x80, []byte{0x04, 0x00}),
 		"foreign exception":  privateProductionFrame(t, 1, 0x65|0x80, []byte{0x04}),
@@ -359,7 +370,8 @@ func TestRTUProductionPrivateFunctionMalformedAndCRCFramesRemainTerminalEvidence
 			stream.queue(frame)
 			e := privateProductionEndpoint(t, stream, &privateProductionAdmission{admit: true}, 1)
 			responses, evidence, err := e.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), nil)
-			if err == nil || responses != nil || evidence.Current || evidence.IntegrityValid || evidence.TerminalOutcome != "transport_fault" || evidence.ReceiptWall.IsZero() {
+			var pe *ProtocolError
+			if !errors.As(err, &pe) || responses != nil || evidence.Current || evidence.IntegrityValid || evidence.TerminalOutcome != "transport_fault" || evidence.ReceiptWall.IsZero() {
 				t.Fatalf("terminal frame %x = %v %#v", frame, err, evidence)
 			}
 			if len(evidence.ResponseADUs) != 1 || !bytes.Equal(evidence.ResponseADUs[0], frame) {
@@ -389,8 +401,8 @@ func TestRTUProductionPrivateFunctionNoByteTimeoutFencesWithoutFabricatedReceipt
 	stream := &privateProductionStream{}
 	e := privateProductionEndpoint(t, stream, &privateProductionAdmission{admit: true}, 1)
 	responses, evidence, err := e.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), nil)
-	if !errors.Is(err, context.DeadlineExceeded) || responses != nil || evidence.Current || evidence.ResponseADUs != nil || !evidence.ReceiptWall.IsZero() || evidence.TerminalOutcome != "transport_fault" {
-		t.Fatalf("timeout = %v %#v", err, evidence)
+	if !errors.Is(err, context.DeadlineExceeded) || responses != nil || evidence.Current || evidence.ResponseADUs != nil || !evidence.ReceiptWall.IsZero() || evidence.TerminalOutcome != "transport_fault" || stream.writeCount() != 1 {
+		t.Fatalf("timeout = %v %#v writes %d", err, evidence, stream.writeCount())
 	}
 	assertPrivateFenced(t, e, stream, request)
 }
@@ -610,4 +622,80 @@ func TestRTUProductionPrivateFunctionEvidenceRetiresWithGeneration(t *testing.T)
 			t.Fatalf("evidence after close: %#v", last)
 		}
 	})
+}
+
+func TestRTUProductionPrivateFunctionSkipsBufferedForeignUnitsBeforeWrite(t *testing.T) {
+	request := privateProductionRequest(t, privateProductionCode, privateProductionPayload)
+	foreignA := privateProductionFrame(t, 2, privateProductionCode, []byte{0x11})
+	foreignB := privateProductionFrame(t, 2, privateProductionCode, []byte{0x22, 0x33})
+	reply := privateProductionFrame(t, 1, privateProductionCode, []byte{0x44})
+	stream := &privateProductionStream{}
+	stream.queue(foreignA, foreignB, reply)
+	endpoint := privateProductionEndpoint(t, stream, &privateProductionAdmission{admit: true}, 1)
+	responses, evidence, err := endpoint.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), nil)
+	stream.mu.Lock()
+	queued := make([][]byte, len(stream.queuedAtWrite))
+	for i, frame := range stream.queuedAtWrite {
+		queued[i] = cloneBytes(frame)
+	}
+	stream.mu.Unlock()
+	stillQueued := false
+	for _, segment := range queued {
+		if bytes.Equal(segment, foreignA) || bytes.Equal(segment, foreignB) {
+			stillQueued = true
+		}
+	}
+	if stillQueued {
+		t.Fatalf("wrote before skipping foreign frames: %x", queued)
+	}
+	remaining := bytes.Join(queued, nil)
+	if !bytes.Equal(remaining, reply) && !bytes.Equal(remaining, reply[1:]) {
+		t.Fatalf("correlated frame consumed before the write: %x", remaining)
+	}
+	if err != nil || !evidence.Current || !evidence.IntegrityValid || evidence.TerminalOutcome != "success" || evidence.Generation != 1 || stream.writeCount() != 1 {
+		t.Fatalf("exchange = %v %#v writes %d", err, evidence, stream.writeCount())
+	}
+	if len(responses) != 1 || !bytes.Equal(responses[0].Bytes(), reply) || !bytes.Equal(responses[0].Payload(), []byte{0x44}) {
+		t.Fatalf("responses = %#v", responses)
+	}
+	if len(evidence.ResponseADUs) != 3 || !bytes.Equal(evidence.ResponseADUs[0], foreignA) || !bytes.Equal(evidence.ResponseADUs[1], foreignB) || !bytes.Equal(evidence.ResponseADUs[2], reply) {
+		t.Fatalf("skipped evidence = %x", evidence.ResponseADUs)
+	}
+	kept := append([]byte(nil), evidence.ResponseADUs[0]...)
+	kept[0] ^= 0xff
+	stored, ok := endpoint.LastPrivateFunctionEvidence()
+	if !ok || !bytes.Equal(stored.ResponseADUs[0], foreignA) || !bytes.Equal(stored.ResponseADUs[1], foreignB) || !bytes.Equal(stored.ResponseADUs[2], reply) {
+		t.Fatalf("stored skipped evidence = %#v", stored)
+	}
+	stream.queue(reply)
+	if _, next, nextErr := endpoint.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), nil); nextErr != nil || !next.Current || next.Generation != 1 {
+		t.Fatalf("successor = %v %#v", nextErr, next)
+	}
+}
+
+func TestRTUProductionPrivateFunctionKeepsWaitingPastForeignUnit(t *testing.T) {
+	request := privateProductionRequest(t, privateProductionCode, privateProductionPayload)
+	echo := privateProductionFrame(t, 1, privateProductionCode, privateProductionPayload)
+	foreign := privateProductionFrame(t, 2, 0x65, []byte{0x55, 0x66})
+	terminal := privateProductionFrame(t, 1, privateProductionCode, []byte{0x06})
+	stream := &privateProductionStream{}
+	stream.queue(echo, foreign, terminal)
+	endpoint := privateProductionEndpoint(t, stream, &privateProductionAdmission{admit: true}, 4)
+	responses, evidence, err := endpoint.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), echoThenTerminal(request))
+	if err != nil || !evidence.Current || !evidence.IntegrityValid || evidence.TerminalOutcome != "success" || evidence.Generation != 1 {
+		t.Fatalf("exchange = %v %#v", err, evidence)
+	}
+	if len(responses) != 2 || !bytes.Equal(responses[0].Bytes(), echo) || !bytes.Equal(responses[1].Bytes(), terminal) {
+		t.Fatalf("responses = %#v", responses)
+	}
+	if len(evidence.ResponseADUs) != 3 || !bytes.Equal(evidence.ResponseADUs[0], echo) || !bytes.Equal(evidence.ResponseADUs[1], foreign) || !bytes.Equal(evidence.ResponseADUs[2], terminal) {
+		t.Fatalf("evidence = %x", evidence.ResponseADUs)
+	}
+	if stream.writeCount() != 1 {
+		t.Fatalf("writes = %d", stream.writeCount())
+	}
+	stream.queue(terminal)
+	if _, _, nextErr := endpoint.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), nil); nextErr != nil {
+		t.Fatalf("successor fenced: %v", nextErr)
+	}
 }

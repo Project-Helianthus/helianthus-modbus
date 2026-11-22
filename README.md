@@ -246,7 +246,7 @@ from deadlocking runtime ownership locks. Sink panics are contained and counted
 without poisoning endpoint ownership state.
 
 The normative cross-repository boundary is
-[`modbus-multivendor-boundaries.md`](https://github.com/Project-Helianthus/helianthus-docs-ebus/blob/main/docs/platform/modbus-multivendor-boundaries.md).
+[`modbus-multivendor-boundaries.md`](https://github.com/Project-Helianthus/helianthus-docs-ebus/blob/977614c944cd685bef75b5b12148e1110ed7653a/docs/platform/modbus-multivendor-boundaries.md).
 
 ## Development
 

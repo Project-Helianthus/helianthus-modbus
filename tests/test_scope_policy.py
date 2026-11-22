@@ -42,7 +42,7 @@ class ScopePolicyTests(unittest.TestCase):
 
     def test_foreign_helianthus_dependency_is_rejected(self) -> None:
         for import_path in (
-            "github.com/Project-Helianthus/helianthus-ebusgateway/internal/x",
+            "github.com/Project-Helianthus/helianthus-gateway/internal/x",
             "github.com/Project-Helianthus/helianthus-modbusreg",
         ):
             with self.subTest(import_path=import_path):

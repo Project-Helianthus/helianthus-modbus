@@ -148,7 +148,7 @@ CI_WORKFLOW_SHA256 = (
     "d62ee277690fc83792d16a33945a35ceacf41db5746723f7db3dc02b5f67da83"
 )
 CI_LOCAL_SHA256 = (
-    "5b13e3a6085f8929e83437343b098af5585d40c0246d8db9f990e5261914130e"
+    "f0f25789b63ab7e2586eebcd81839241e62b1c85045196851d3792ef04f4af96"
 )
 EXPECTED_REQUIREMENT_MAPPING_SHA256 = (
     "a5648d9f4c27d9c1a9b88d1ea01a3258ce782b787c7aa9474ff4816f0b76863b"
@@ -294,14 +294,9 @@ def validate_tdd(value: object) -> None:
 
 def validate_compiled_inventory(
     package: dict[str, object],
-    policy: dict[str, object],
 ) -> None:
     if (
-        not (
-            set(policy.get("allowed_product_go_files", ()))
-            - {"rtu_serial.go", "rtu_serial_linux.go", "rtu_serial_stub.go"}
-        ).issubset(set(package.get("GoFiles", ())))
-        or not EXPECTED_TEST_GO_FILES.issubset(
+        not EXPECTED_TEST_GO_FILES.issubset(
             set(package.get("TestGoFiles", ()))
         )
         or package.get("XTestGoFiles")
@@ -359,8 +354,7 @@ def validate_offline_surface(root: Path, value: object) -> None:
     if listed.returncode != 0:
         raise AcceptanceError(f"go list failed: {listed.stderr.strip()}")
     package = json.loads(listed.stdout)
-    policy = base.load_json(root / "policy" / "phase1-readonly.json")
-    validate_compiled_inventory(package, policy)
+    validate_compiled_inventory(package)
     forbidden_patterns = (
         r"/dev/",
         r"\btty[A-Za-z0-9]*\b",

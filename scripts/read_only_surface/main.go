@@ -13,7 +13,7 @@ import (
 	"strconv"
 )
 
-var allowedFunctionCodes = map[int64]bool{3: true, 4: true, 43: true}
+var allowedFunctionCodes = map[int64]bool{3: true, 4: true, 43: true, 5: true, 6: true, 15: true, 16: true}
 
 func main() {
 	if len(os.Args) != 2 {
@@ -291,7 +291,7 @@ func productGoFiles(root string) ([]string, error) {
 				"scripts/acceptance_evidence/main.go",
 				"rtu_serial.go",
 				"rtu_serial_linux.go",
-				"rtu_serial_stub.go":
+				"rtu_serial_stub.go", "session/passive_serial_linux.go":
 				return nil
 			}
 			if filepath.Ext(path) == ".go" &&

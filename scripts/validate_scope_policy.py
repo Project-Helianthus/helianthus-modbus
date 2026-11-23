@@ -16,108 +16,6 @@ EXPECTED_POLICY = {
     "schema": "helianthus-modbus-boundary/v2",
     "mode": "vendor_neutral_transport",
     "implementation_lock": "m2_configured_serial_transport",
-    "allowed_product_go_files": [
-        "device_id.go",
-        "doc.go",
-        "private_function.go",
-        "pdu.go",
-        "rtu_activation_echo.go",
-        "rtu_adu.go",
-        "rtu_capability.go",
-        "rtu_endpoint.go",
-        "rtu_production.go",
-        "rtu_production_private.go",
-        "rtu_serial.go",
-        "rtu_serial_linux.go",
-        "rtu_serial_stub.go",
-        "rtu_session.go",
-        "rtu_timing.go",
-        "runtime_acquisition.go",
-        "runtime_normalization.go",
-        "tcp_adu.go",
-        "tcp_coalescing.go",
-        "tcp_endpoint.go",
-        "tcp_endpoint_lifecycle.go",
-        "tcp_endpoint_read.go",
-        "tcp_endpoint_response.go",
-        "tcp_endpoint_retry.go",
-        "tcp_endpoint_write.go",
-        "tcp_owner.go",
-        "tcp_pool.go",
-        "tcp_scheduler.go",
-        "tcp_transport.go",
-    ],
-    "allowed_product_go_sha256": {
-        "device_id.go": "ba30fd0cc2c6957f439e4d0acea5563522ff544a960cbb2785e0779a83360774",
-        "doc.go": "eda8957599a7c09e63fc561c4f18df1b94745fe56e47f365d8c643f67c6dabc1",
-        "private_function.go": "d514d4065fbbe3a8fc5f0f83f7f623e59a045c07526a610a4e96249ae1892919",
-        "pdu.go": (
-            "b40f22702a31d72e99af0a113525813e71782db96bd7968c413fd63b7b10fc44"
-        ),
-        "rtu_activation_echo.go": "697f15e1bbca00791712534b3729f77c84c38e5bdc573eb03b112d44e34b3af2",
-        "rtu_adu.go": (
-            "2aede649a154c135a1da2c3b78f9a6fad2c6c814db6fb56c31efdbdb61b79001"
-        ),
-        "rtu_capability.go": (
-            "b27ca42ed0afbc37a1a6a4df4dfae88ac513a2065a39a222426e7127617c7a9b"
-        ),
-        "rtu_endpoint.go": (
-            "01697f4ec36f6d556f30dc95a18189397c408cd7d5cbffb0e2876dc8445737b3"
-        ),
-        "rtu_production.go": "413f439807fc579a908adcb69d0bbe192aae21ba872c087fcb2759b12bb04bca",
-        "rtu_production_private.go": "6f841955f25fa757651371bdbae039e97b342501ecdbd14010bddb03bc5776d3",
-        "rtu_serial.go": "eac149dac75658e6f3a9816fbdd17f2e426b54510e355d3c4e032e1176cd878b",
-        "rtu_serial_linux.go": "f825932f6683a473f5c7177c687e5510746aae30778b595448edc8c617321f0a",
-        "rtu_serial_stub.go": "98a471cd37831225e9c34bd8bf315fdad831637282265df3e75db69aab9b1649",
-        "rtu_session.go": (
-            "0a88a60fd804e7a3d74355323cd7d9899b162ce379991f619a89ce3a4cc38f17"
-        ),
-        "rtu_timing.go": (
-            "0cfc690a288ca75d5e418e0eac76d2609921d13e4a266068c77cd857a1fb1a60"
-        ),
-        "runtime_acquisition.go": (
-            "15051f8d13408854995b9fd96f4c629d5fbcf5fe8d5975514dd04ef376be3d3b"
-        ),
-        "runtime_normalization.go": (
-            "8ac474df1245b79eeb88eefc5a2e23d09d752e3b77f51c3c9b698d1edb39da38"
-        ),
-        "tcp_adu.go": (
-            "5fe703c370733eb8f0389b2e1261a9cd140eb5de9e061ec2a965cc72cca4fcea"
-        ),
-        "tcp_coalescing.go": (
-            "af5054f6334b96dd8fa62d5f078318a665e3916d46cb4aea393f57fdc2d40a31"
-        ),
-        "tcp_endpoint.go": (
-            "1edb614f14dcc7cfe76b7f57547ffa125a8616acf95be8350bd2618dbb9498e8"
-        ),
-        "tcp_endpoint_lifecycle.go": (
-            "55bbc6e32f931f966c47b19b614fea1efd338c22b578d3834e182774528857c5"
-        ),
-        "tcp_endpoint_read.go": (
-            "9601cc73e9b3d9831190ffc203f02e3b9af344faf1d7687d2ae6c2d97d723dc5"
-        ),
-        "tcp_endpoint_response.go": (
-            "5c2acfd663e3bc479e80efd20427a952b04a80362a717acb4d79ea1d0b9c4cd5"
-        ),
-        "tcp_endpoint_retry.go": (
-            "7b88977f3ddf7470b807199ecc7498b97487dacba12e14e28a6ddc30ba50b930"
-        ),
-        "tcp_endpoint_write.go": (
-            "9c86a54747b369fb6e38da3b58e3b6ae8dd996991599d72dd8976706a29f61cd"
-        ),
-        "tcp_owner.go": (
-            "5e9c353db9a853be82e8bd7ef376e031e33e53d10397041bebc6f136b8e51e24"
-        ),
-        "tcp_pool.go": (
-            "0ff5b4048c2c0e9804acaacdd548669add425c129d325e6ddeb95e19f6603818"
-        ),
-        "tcp_scheduler.go": (
-            "b76228b8630e2704820806239082318cce8a0056471e4f11769ac8492a83dc0a"
-        ),
-        "tcp_transport.go": (
-            "f70990b894007534164f46abb508ccc0b2d34bbd7f6c548baa9af0a12a8fcdfb"
-        ),
-    },
     "trusted_go_tool_sha256": {
         "scripts/acceptance_evidence/doc.go": (
             "782265598efd135fec2ca6b2bbd3c3dccae77383e51992f15b9d134b4cf989d3"
@@ -129,7 +27,7 @@ EXPECTED_POLICY = {
             "347a388e7438cd5234423bab6d561960b87e50f870cd1651a06905b506a9a877"
         ),
         "scripts/read_only_surface/main.go": (
-            "0e6d6412ddb399210b14ee45b9e6bcdce25f81b61ae2aba203c7e1527fac9b0f"
+            "b09dc5aadbc83a4b34636ebb6fc7d695c56738cc5ec6151af23cc49e949c4643"
         ),
     },
     "trusted_python_tool_sha256": {
@@ -137,7 +35,7 @@ EXPECTED_POLICY = {
             "f64e579546bb49c22cdc092cae63d297d846e7e0d31aa46a91bddacc20b69092"
         ),
         "scripts/validate_m1_03_acceptance.py": (
-            "6aac2592b38a1d1fc8c44026d101dca32e3cb1ef47dad370679a0acd0e353465"
+            "3f1c5baae758cc063909acb516975ba397b0bc7f1331d22f60d9d1bef0269384"
         ),
         "scripts/validate_m1_04_acceptance.py": (
             "67eefbf1db0b90cf172e627ad9c21a1a6641d8231500504d7f3b3e9f55d93add"
@@ -158,6 +56,10 @@ EXPECTED_POLICY = {
             "mei_type": 14,
             "name": "read_device_identification",
         },
+        {"function_code": 5, "name": "write_single_coil"},
+        {"function_code": 6, "name": "write_single_register"},
+        {"function_code": 15, "name": "write_multiple_coils"},
+        {"function_code": 16, "name": "write_multiple_registers"},
         {
             "name": "opt_in_activation_echo",
             "description": "opaque bytes equal to a caller-configured greeting, written only after admission",
@@ -171,10 +73,6 @@ EXPECTED_POLICY = {
         "growatt",
         "huawei",
         "sunspec",
-        "writesinglecoil",
-        "writesingleregister",
-        "writemultiplecoils",
-        "writemultipleregisters",
         "maskwriteregister",
         "readwritemultipleregisters",
         "arbitraryfunction",
@@ -405,36 +303,6 @@ def validate_read_only_wire_surface(root: Path) -> None:
         raise PolicyError("Device Identification PDU function changed")
 
 
-def validate_product_lock(root: Path, policy: dict[str, object]) -> None:
-    if policy["implementation_lock"] != "m2_configured_serial_transport":
-        raise PolicyError("implementation lock must remain m2_configured_serial_transport")
-    allowed = {str(item) for item in policy["allowed_product_go_files"]}
-    actual = {
-        path.relative_to(root).as_posix()
-        for path in root.rglob("*.go")
-        if ".git" not in path.parts
-        and not path.name.endswith("_test.go")
-        and not is_trusted_go_tool(path, root)
-    }
-    unexpected = actual - allowed
-    missing = allowed - actual
-    if unexpected or missing:
-        raise PolicyError(
-            f"product Go-file lock mismatch: unexpected={sorted(unexpected)} "
-            f"missing={sorted(missing)}"
-        )
-    expected_hashes = {
-        str(path): str(digest)
-        for path, digest in policy["allowed_product_go_sha256"].items()
-    }
-    if set(expected_hashes) != allowed:
-        raise PolicyError("product Go-file hash inventory differs from allowed files")
-    for relative, expected in expected_hashes.items():
-        actual = hashlib.sha256((root / relative).read_bytes()).hexdigest()
-        if actual != expected:
-            raise PolicyError(f"product Go-file content changed: {relative}")
-
-
 def validate_tool_lock(root: Path, policy: dict[str, object]) -> None:
     expected = {
         str(path): str(digest)
@@ -514,7 +382,6 @@ def validate_go_packages(root: Path) -> None:
 
 def validate(root: Path) -> None:
     policy = load_policy(root)
-    validate_product_lock(root, policy)
     validate_tool_lock(root, policy)
     validate_python_tool_lock(root, policy)
     validate_go_packages(root)

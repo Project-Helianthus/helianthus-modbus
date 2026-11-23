@@ -46,6 +46,19 @@ fi
 echo "==> scope gate"
 ./scripts/scope_gate.sh
 
+echo "==> size ratchet guard"
+python3 -m unittest discover -s scripts/tests -p 'test_size_ratchet.py' -v
+echo "==> size ratchet"
+python3 scripts/check_size_ratchet.py --check
+
+echo "==> behavior-name ratchet guard"
+python3 -m unittest discover -s scripts/tests -p 'test_behavior_name_gate.py' -v
+echo "==> behavior-name ratchet"
+python3 scripts/check_behavior_names.py --check
+
+echo "==> Go lint baseline guard"
+python3 -m unittest discover -s scripts/tests -p 'test_go_lint_baseline.py' -v
+
 echo "==> read-only AST surface"
 GOWORK=off go run ./scripts/read_only_surface .
 
@@ -95,6 +108,8 @@ if command -v golangci-lint >/dev/null 2>&1; then
     exit 1
   fi
   golangci-lint run ./...
+  echo "==> Go lint baseline"
+  python3 scripts/check_go_lint_baseline.py --check
 elif [[ "${HELIANTHUS_EXTERNAL_LINT_JOB:-}" == "1" ]]; then
   echo "==> golangci-lint delegated to required CI lint job"
 else

@@ -76,59 +76,55 @@ class M103AcceptanceTests(unittest.TestCase):
     def test_offline_surface_rejects_physical_writer(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            policy = json.loads(
-                (ROOT / "policy" / "phase1-readonly.json").read_text(
-                    encoding="utf-8"
-                )
-            )
-            for relative in policy["allowed_product_go_files"]:
-                shutil.copy2(ROOT / relative, root / relative)
+            for source in ROOT.glob("*.go"):
+                if not source.name.endswith("_test.go"):
+                    shutil.copy2(source, root / source.name)
+            for name in sorted(validator.EXPECTED_TEST_GO_FILES):
+                shutil.copy2(ROOT / name, root / name)
             shutil.copy2(ROOT / "go.mod", root / "go.mod")
             (root / "policy").mkdir()
             shutil.copy2(
                 ROOT / "policy" / "phase1-readonly.json",
                 root / "policy" / "phase1-readonly.json",
             )
+            offline_surface = {
+                "physical_io_sites": 0,
+                "gateway_dependencies": 0,
+                "vendor_profile_dependencies": 0,
+                "cgo_files": 0,
+                "go_mod_sha256": validator.base.sha256(
+                    (ROOT / "go.mod").read_bytes()
+                ),
+            }
+            validator.validate_offline_surface(root, offline_surface)
             endpoint = root / "rtu_endpoint.go"
             endpoint.write_text(
                 endpoint.read_text(encoding="utf-8")
                 + "\nfunc physicalEscape(dst io.Writer) {}\n",
                 encoding="utf-8",
             )
-            with self.assertRaises(validator.AcceptanceError):
-                validator.validate_offline_surface(
-                    root,
-                    {
-                        "physical_io_sites": 0,
-                        "gateway_dependencies": 0,
-                        "vendor_profile_dependencies": 0,
-                        "cgo_files": 0,
-                        "go_mod_sha256": (
-                            "c64fd63d81e8a9c6b013d06f8db676621b3945be57e203b"
-                            "d004910270383617f"
-                        ),
-                    },
-                )
+            with self.assertRaises(validator.AcceptanceError) as raised:
+                validator.validate_offline_surface(root, offline_surface)
+            self.assertIn("exposes physical I/O pattern", str(raised.exception))
 
     def test_compiled_inventory_allows_additive_tests_and_rejects_non_go_sources(
         self,
     ) -> None:
-        policy = json.loads(
-            (ROOT / "policy" / "phase1-readonly.json").read_text(
-                encoding="utf-8"
-            )
-        )
         package = {
-            "GoFiles": policy["allowed_product_go_files"],
+            "GoFiles": sorted(
+                source.name
+                for source in ROOT.glob("*.go")
+                if not source.name.endswith("_test.go")
+            ),
             "TestGoFiles": sorted(validator.EXPECTED_TEST_GO_FILES),
         }
-        validator.validate_compiled_inventory(package, policy)
+        validator.validate_compiled_inventory(package)
         package["TestGoFiles"].append("m1_03_extra_test.go")
-        validator.validate_compiled_inventory(package, policy)
+        validator.validate_compiled_inventory(package)
         package["TestGoFiles"].pop()
         package["SFiles"] = ["unlocked_amd64.s"]
         with self.assertRaises(validator.AcceptanceError):
-            validator.validate_compiled_inventory(package, policy)
+            validator.validate_compiled_inventory(package)
 
     def test_offline_filesystem_rejects_arch_specific_and_embed_sources(
         self,

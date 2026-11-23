@@ -17,6 +17,12 @@ validator = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(validator)
 
 
+def copy_product_sources(root: Path) -> None:
+    for source in SCRIPT.parents[1].glob("*.go"):
+        if not source.name.endswith("_test.go"):
+            (root / source.name).write_bytes(source.read_bytes())
+
+
 class ScopePolicyTests(unittest.TestCase):
     def write_policy(self, root: Path, policy: dict[str, object]) -> None:
         path = root / "policy" / "phase1-readonly.json"
@@ -61,63 +67,6 @@ class ScopePolicyTests(unittest.TestCase):
             validator.EXPECTED_POLICY,
         )
 
-    def materialize_product_lock(
-        self,
-        root: Path,
-    ) -> dict[str, object]:
-        policy = copy.deepcopy(validator.EXPECTED_POLICY)
-        for relative in policy["allowed_product_go_files"]:
-            target = root / relative
-            target.write_bytes((SCRIPT.parents[1] / relative).read_bytes())
-            policy["allowed_product_go_sha256"][relative] = hashlib.sha256(
-                target.read_bytes()
-            ).hexdigest()
-        return policy
-
-    def test_unlisted_product_file_is_rejected_by_product_lock(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            policy = self.materialize_product_lock(root)
-            (root / "extra.go").write_text(
-                "package modbus\nfunc request(code byte) []byte { return []byte{code} }\n",
-                encoding="utf-8",
-            )
-            with self.assertRaises(validator.PolicyError):
-                validator.validate_product_lock(root, policy)
-
-    def test_nested_product_file_is_rejected_by_product_lock(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            policy = self.materialize_product_lock(root)
-            nested = root / "internal" / "escape"
-            nested.mkdir(parents=True)
-            (nested / "escape.go").write_text(
-                "package escape\nfunc emit() {}\n",
-                encoding="utf-8",
-            )
-            with self.assertRaises(validator.PolicyError):
-                validator.validate_product_lock(root, policy)
-
-    def test_nested_file_below_trusted_tool_is_not_exempt(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            policy = self.materialize_product_lock(root)
-            nested = root / "scripts" / "read_only_surface" / "escape"
-            nested.mkdir(parents=True)
-            (nested / "emit.go").write_text(
-                (
-                    "package escape\n"
-                    "import \"net\"\n"
-                    "func Emit(conn net.Conn, frame []byte) error {\n"
-                    "    _, err := conn.Write(frame)\n"
-                    "    return err\n"
-                    "}\n"
-                ),
-                encoding="utf-8",
-            )
-            with self.assertRaises(validator.PolicyError):
-                validator.validate_product_lock(root, policy)
-
     def test_acceptance_validator_is_content_locked(self) -> None:
         for changed in validator.TRUSTED_PYTHON_TOOL_FILES:
             with self.subTest(changed=changed):
@@ -141,27 +90,6 @@ class ScopePolicyTests(unittest.TestCase):
                     with self.assertRaises(validator.PolicyError):
                         validator.validate_python_tool_lock(root, policy)
 
-    def test_test_file_is_not_product_code_under_product_lock(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            policy = self.materialize_product_lock(root)
-            (root / "pdu_test.go").write_text(
-                "package modbus\nfunc missingImplementation() {}\n",
-                encoding="utf-8",
-            )
-            validator.validate_product_lock(root, policy)
-
-    def test_raw_pdu_in_allowed_doc_file_is_rejected(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            policy = self.materialize_product_lock(root)
-            (root / "doc.go").write_text(
-                "package modbus\nfunc request(code byte) []byte { return []byte{code} }\n",
-                encoding="utf-8",
-            )
-            with self.assertRaises(validator.PolicyError):
-                validator.validate_product_lock(root, policy)
-
     def test_vendor_semantics_in_go_source_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -172,24 +100,77 @@ class ScopePolicyTests(unittest.TestCase):
             with self.assertRaises(validator.PolicyError):
                 validator.validate_go_sources(root, validator.EXPECTED_POLICY)
 
-    def test_write_surface_token_is_rejected(self) -> None:
+    def test_approved_write_function_names_pass_the_source_token_gate(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "operation.go").write_text(
-                "package modbus\nfunc WriteSingleRegister() {}\n",
+                (
+                    "package modbus\n"
+                    "func WriteSingleCoil() {}\n"
+                    "func WriteSingleRegister() {}\n"
+                    "func WriteMultipleCoils() {}\n"
+                    "func WriteMultipleRegisters() {}\n"
+                ),
                 encoding="utf-8",
             )
-            with self.assertRaises(validator.PolicyError):
-                validator.validate_go_sources(root, validator.EXPECTED_POLICY)
+            validator.validate_go_sources(root, validator.EXPECTED_POLICY)
+
+    def test_unsupported_write_function_names_are_rejected(self) -> None:
+        for name in ("MaskWriteRegister", "ReadWriteMultipleRegisters"):
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    (root / "operation.go").write_text(
+                        f"package modbus\nfunc {name}() {{}}\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(validator.PolicyError):
+                        validator.validate_go_sources(
+                            root,
+                            validator.EXPECTED_POLICY,
+                        )
+
+    def test_numeric_function_codes_admit_only_approved_write_codes(self) -> None:
+        for code, admitted in ((5, True), (6, True), (15, True), (16, True), (22, False)):
+            with self.subTest(code=code):
+                with tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    copy_product_sources(root)
+                    (root / "operation.go").write_text(
+                        (
+                            "package modbus\n"
+                            f"func operation() FunctionCode {{ return FunctionCode({code}) }}\n"
+                        ),
+                        encoding="utf-8",
+                    )
+                    result = subprocess.run(
+                        [
+                            "go",
+                            "run",
+                            "./scripts/read_only_surface",
+                            str(root),
+                        ],
+                        cwd=SCRIPT.parents[1],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        env={**__import__("os").environ, "GOWORK": "off"},
+                    )
+                    if admitted:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(
+                            "disallowed numeric FunctionCode conversion",
+                            result.stderr,
+                        )
 
     def test_neutral_numeric_write_api_is_rejected_independently_of_hashes(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for relative in validator.EXPECTED_POLICY["allowed_product_go_files"]:
-                target = root / relative
-                target.write_bytes((SCRIPT.parents[1] / relative).read_bytes())
+            copy_product_sources(root)
             (root / "neutral.go").write_text(
                 (
                     "package modbus\n"
@@ -207,9 +188,7 @@ class ScopePolicyTests(unittest.TestCase):
     ) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for relative in validator.EXPECTED_POLICY["allowed_product_go_files"]:
-                target = root / relative
-                target.write_bytes((SCRIPT.parents[1] / relative).read_bytes())
+            copy_product_sources(root)
             path = root / "tcp_adu.go"
             path.write_text(
                 path.read_text(encoding="utf-8")
@@ -230,9 +209,7 @@ class ScopePolicyTests(unittest.TestCase):
     ) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for relative in validator.EXPECTED_POLICY["allowed_product_go_files"]:
-                target = root / relative
-                target.write_bytes((SCRIPT.parents[1] / relative).read_bytes())
+            copy_product_sources(root)
             path = root / "doc.go"
             path.write_text(
                 (
@@ -251,9 +228,7 @@ class ScopePolicyTests(unittest.TestCase):
     def test_ast_gate_rejects_method_value_write_alias(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for relative in validator.EXPECTED_POLICY["allowed_product_go_files"]:
-                target = root / relative
-                target.write_bytes((SCRIPT.parents[1] / relative).read_bytes())
+            copy_product_sources(root)
             path = root / "tcp_transport.go"
             path.write_text(
                 path.read_text(encoding="utf-8")
@@ -287,9 +262,7 @@ class ScopePolicyTests(unittest.TestCase):
     def test_ast_gate_rejects_reflective_write_escape(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for relative in validator.EXPECTED_POLICY["allowed_product_go_files"]:
-                target = root / relative
-                target.write_bytes((SCRIPT.parents[1] / relative).read_bytes())
+            copy_product_sources(root)
             (root / "escape.go").write_text(
                 (
                     "package modbus\n"
@@ -321,9 +294,7 @@ class ScopePolicyTests(unittest.TestCase):
     def test_ast_gate_recursively_rejects_nested_direct_write(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for relative in validator.EXPECTED_POLICY["allowed_product_go_files"]:
-                target = root / relative
-                target.write_bytes((SCRIPT.parents[1] / relative).read_bytes())
+            copy_product_sources(root)
             nested = root / "internal" / "escape"
             nested.mkdir(parents=True)
             (nested / "escape.go").write_text(
@@ -356,9 +327,7 @@ class ScopePolicyTests(unittest.TestCase):
     def test_ast_gate_rejects_io_copy_write_escape(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for relative in validator.EXPECTED_POLICY["allowed_product_go_files"]:
-                target = root / relative
-                target.write_bytes((SCRIPT.parents[1] / relative).read_bytes())
+            copy_product_sources(root)
             path = root / "tcp_transport.go"
             path.write_text(
                 path.read_text(encoding="utf-8")
@@ -390,9 +359,7 @@ class ScopePolicyTests(unittest.TestCase):
     def test_ast_gate_rejects_io_write_string_escape(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for relative in validator.EXPECTED_POLICY["allowed_product_go_files"]:
-                target = root / relative
-                target.write_bytes((SCRIPT.parents[1] / relative).read_bytes())
+            copy_product_sources(root)
             path = root / "tcp_transport.go"
             path.write_text(
                 path.read_text(encoding="utf-8")
@@ -426,9 +393,7 @@ class ScopePolicyTests(unittest.TestCase):
     def test_ast_gate_rejects_aliased_write_package(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for relative in validator.EXPECTED_POLICY["allowed_product_go_files"]:
-                target = root / relative
-                target.write_bytes((SCRIPT.parents[1] / relative).read_bytes())
+            copy_product_sources(root)
             path = root / "tcp_transport.go"
             source = path.read_text(encoding="utf-8").replace(
                 '\t"fmt"\n',
@@ -461,9 +426,7 @@ class ScopePolicyTests(unittest.TestCase):
     def test_ast_gate_rejects_deadline_capability_escape(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for relative in validator.EXPECTED_POLICY["allowed_product_go_files"]:
-                target = root / relative
-                target.write_bytes((SCRIPT.parents[1] / relative).read_bytes())
+            copy_product_sources(root)
             path = root / "tcp_transport.go"
             path.write_text(
                 path.read_text(encoding="utf-8")
@@ -496,9 +459,7 @@ class ScopePolicyTests(unittest.TestCase):
     def test_ast_gate_rejects_mutated_authorized_adu(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for relative in validator.EXPECTED_POLICY["allowed_product_go_files"]:
-                target = root / relative
-                target.write_bytes((SCRIPT.parents[1] / relative).read_bytes())
+            copy_product_sources(root)
             path = root / "tcp_transport.go"
             source = path.read_text(encoding="utf-8")
             source = source.replace(
@@ -529,9 +490,7 @@ class ScopePolicyTests(unittest.TestCase):
     def test_ast_gate_rejects_noncanonical_adu_trace_encoding(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for relative in validator.EXPECTED_POLICY["allowed_product_go_files"]:
-                target = root / relative
-                target.write_bytes((SCRIPT.parents[1] / relative).read_bytes())
+            copy_product_sources(root)
             path = root / "tcp_transport.go"
             source = path.read_text(encoding="utf-8")
             source = source.replace(

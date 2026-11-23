@@ -34,14 +34,20 @@ class ThresholdTests(unittest.TestCase):
 
     def test_each_baseline_identity_field(self):
         old = record(100)
-        for field, value in [("path", "other.go"), ("symbol", "Write"),
-                             ("metric", "file_lines")]:
+        for field, value in [("symbol", "Write"), ("metric", "file_lines")]:
             with self.subTest(field=field):
                 changed = {**old, field: value}
                 if field == "metric":
                     changed["count"] = 1100
                 errors, _ = ratchet.evaluate([changed], baseline(old))
                 self.assertTrue(errors)
+
+    def test_other_file_soft_debt_is_reported_without_blocking(self):
+        old = record(100)
+        moved = {**old, "path": "other.go"}
+        errors, notices = ratchet.evaluate([moved], baseline(old))
+        self.assertEqual(errors, [])
+        self.assertEqual(notices, ["SOFT other.go:Read:function_lines=100"])
 
     def test_growth_by_one(self):
         for kind, metrics in ratchet.LIMITS.items():
@@ -64,12 +70,18 @@ class ThresholdTests(unittest.TestCase):
     def test_removal_is_allowed(self):
         self.assertEqual(ratchet.evaluate([], baseline(record(100)))[0], [])
 
-    def test_soft_move_or_rename_is_rejected(self):
-        for field, value in [("path", "moved.go"), ("symbol", "Renamed")]:
-            with self.subTest(field=field):
-                old = record(100)
-                errors, _ = ratchet.evaluate([{**old, field: value}], baseline(old))
-                self.assertTrue(any("moved/renamed" in error for error in errors))
+    def test_same_file_soft_symbol_rename_is_rejected(self):
+        old = record(100)
+        errors, _ = ratchet.evaluate([{**old, "symbol": "Renamed"}], baseline(old))
+        self.assertTrue(any("moved/renamed" in error for error in errors))
+
+    def test_unrelated_retirement_does_not_reject_existing_soft_debt(self):
+        retired = record(538, "file_lines", path="scripts/validator.py", symbol="")
+        current = record(405, "file_lines", path=retired["path"], symbol="")
+        unrelated = record(966, "file_lines", "test", "rtu_activation_echo_test.go", "")
+        errors, notices = ratchet.evaluate([current, unrelated], baseline(retired))
+        self.assertEqual(errors, [])
+        self.assertEqual(notices, ["SOFT rtu_activation_echo_test.go::file_lines=966"])
 
     def test_new_soft_is_report_only(self):
         errors, notices = ratchet.evaluate([record(81)], {})

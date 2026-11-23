@@ -10,8 +10,8 @@ names. *_test.go and Python beneath any tests/ directory are tests.
 
 The baseline records every soft violation, including hard debt. New soft debt is
 reported; new hard debt and growth of any recorded debt fail. Retired identities
-paired with new debt of the same metric are rejected as possible moves/renames:
-review must reconcile the exact baseline entries rather than laundering debt.
+paired with new debt in the same file and metric are rejected as possible symbol
+renames. Unrelated file shrinkage cannot make soft debt elsewhere fail.
 Shrinkage and outright removal are allowed. Baselines are not release clearance:
 existing release debt remains due before 0.7. There are no inline exemptions;
 exact, justified exceptions require a separate review of the baseline change.
@@ -174,7 +174,8 @@ def evaluate(records, baseline):
         if key not in baseline:
             if count > hard:
                 errors.append("new hard violation: " + label)
-            if any(old[2] == record["metric"] for old in retired):
+            if any(old[0] == record["path"] and old[2] == record["metric"]
+                   for old in retired):
                 errors.append("possible moved/renamed debt: " + label)
     return errors, notices
 

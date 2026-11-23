@@ -8,8 +8,12 @@ read execution. It does not own vendor semantics, vendor profiles, canonical
 or universal semantics, gateway composition, or consumer/output bindings.
 
 Keep vendor-specific identities, maps, decoders, function admission, and
-qualification in the profile registry. The standard public PDU surface is
-read-only FC03, FC04, and FC2B/MEI0E. Byte-opaque private-function framing is
+qualification in the profile registry. The standard public PDU surface admits
+FC03, FC04 and FC2B/MEI0E plus the generic write functions FC05, FC06, FC0F
+and FC10. [Issue #142](https://github.com/Project-Helianthus/helianthus-modbus/issues/142)
+(Board decision, 2026-11-22) says "Admit function codes 5, 6, 15 and 16 beside
+3, 4 and 43." Vendor-specific write admission remains in the profile registry.
+Byte-opaque private-function framing is
 transport infrastructure only; it is not a vendor decoder, profile, or
 operation-admission mechanism. Preserve valid per-field state on partial
 failure where the owning API permits it; never replace last-known-good state

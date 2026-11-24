@@ -349,3 +349,63 @@ func (conn *registerWriteRaceConn) count() int {
 	defer conn.mu.Unlock()
 	return conn.writes
 }
+
+func TestRegisterWriteTCPSplitAcknowledgement(t *testing.T) {
+	endpoint := registerWriteNewTCP(t, nil)
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	handle := registerWriteOpen(t, endpoint, client)
+	registerWritePinTransaction(endpoint, handle, 1)
+	generation := handle.Generation()
+	ack := registerWriteExampleEcho(t)
+	errc := make(chan error, 1)
+	go func() { errc <- registerWriteSendSplitEcho(server, ack) }()
+	ctx, cancel := registerWriteContext()
+	defer cancel()
+	got, err := endpoint.WriteSingleRegister(ctx, handle, 17, 1, 3, func(RegisterWriteAdmissionRequest) bool { return true })
+	if err != nil || got.Address != 1 || got.Value != 3 || endpoint.writeRecovery || handle.Generation() != generation {
+		t.Fatalf("ack=%+v err=%v recovery=%v generation=%d", got, err, endpoint.writeRecovery, handle.Generation())
+	}
+	if splitErr := <-errc; splitErr != nil {
+		t.Fatal(splitErr)
+	}
+}
+
+func registerWriteExampleEcho(t *testing.T) []byte {
+	t.Helper()
+	for _, vector := range registerWriteVectors(t) {
+		if vector.Function != 6 {
+			continue
+		}
+		address, value := registerWriteEcho(t, vector.Ack.PDU)
+		if address != 1 || value != 3 {
+			continue
+		}
+		ack := registerWriteDecode(t, vector.Ack.TCP)
+		if len(ack) <= 6 {
+			t.Fatalf("acknowledgement length %d", len(ack))
+		}
+		return ack
+	}
+	t.Fatal("missing function 6 acknowledgement")
+	return nil
+}
+
+func registerWriteSendSplitEcho(peer net.Conn, ack []byte) error {
+	header := make([]byte, 6)
+	if _, err := io.ReadFull(peer, header); err != nil {
+		return err
+	}
+	length := int(header[4])<<8 | int(header[5])
+	if _, err := io.ReadFull(peer, make([]byte, length)); err != nil {
+		return err
+	}
+	if _, err := peer.Write(ack[:6]); err != nil {
+		return err
+	}
+	_, err := peer.Write(ack[6:])
+	return err
+}

@@ -215,15 +215,24 @@ func (endpoint *TCPEndpoint) readRegisterWrite(
 	connection TCPConnectionHandle,
 	requestPDU []byte,
 ) ([]byte, error) {
-	batch, err := endpoint.Read(ctx, connection)
 	function := FunctionCode(requestPDU[0])
-	for _, response := range batch.Responses {
-		reply, replyErr := registerWriteResponsePDU(function, requestPDU, response)
-		if replyErr != nil || reply != nil {
-			return reply, replyErr
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, registerWriteReadError(err)
+		}
+		// One socket read can stop inside an ADU. The decoder keeps that
+		// fragment and the batch is empty, so read again under the same deadline.
+		batch, err := endpoint.Read(ctx, connection)
+		for _, response := range batch.Responses {
+			reply, replyErr := registerWriteResponsePDU(function, requestPDU, response)
+			if replyErr != nil || reply != nil {
+				return reply, replyErr
+			}
+		}
+		if err != nil {
+			return nil, registerWriteReadError(err)
 		}
 	}
-	return nil, registerWriteReadError(err)
 }
 
 func registerWriteResponsePDU(function FunctionCode, requestPDU []byte, response WireResponse) ([]byte, error) {

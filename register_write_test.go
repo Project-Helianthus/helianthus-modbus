@@ -39,7 +39,8 @@ func registerWriteVectors(t *testing.T) []registerWriteVector {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(raw)
-	t.Logf("qq01-fixture session/testdata/modbus-register-writes.json sha256=%x revision=helianthus-docs-semantic#159", sum)
+	const mergedRevisionTree = "cd178f164aa2051887cc79e4a0fe4b7287e138d4"
+	t.Logf("register-write fixture session/testdata/modbus-register-writes.json sha256=%x merged_revision_tree=%s", sum, mergedRevisionTree)
 	var file registerWriteVectorFile
 	if err := json.Unmarshal(raw, &file); err != nil {
 		t.Fatal(err)
@@ -51,7 +52,7 @@ func registerWriteVectors(t *testing.T) []registerWriteVector {
 	for _, vector := range file.Cases {
 		names = append(names, vector.Name)
 	}
-	t.Logf("qq01-cases %v", names)
+	t.Logf("register-write cases %v", names)
 	return file.Cases
 }
 

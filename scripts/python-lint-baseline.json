@@ -18,14 +18,6 @@
     {
       "path": "scripts/validate_m1_03_acceptance.py",
       "rule": "C901",
-      "symbol": "validate_offline_surface",
-      "diagnostic": "`validate_offline_surface` is too complex",
-      "measured": 11,
-      "count": 1
-    },
-    {
-      "path": "scripts/validate_m1_03_acceptance.py",
-      "rule": "C901",
       "symbol": "validate_transport_matrix",
       "diagnostic": "`validate_transport_matrix` is too complex",
       "measured": 11,

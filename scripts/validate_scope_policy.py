@@ -27,7 +27,7 @@ EXPECTED_POLICY = {
             "347a388e7438cd5234423bab6d561960b87e50f870cd1651a06905b506a9a877"
         ),
         "scripts/read_only_surface/main.go": (
-            "b09dc5aadbc83a4b34636ebb6fc7d695c56738cc5ec6151af23cc49e949c4643"
+            "ac4488f126b9cf096e867cb48a718553764f180072b221a592624677f4fb92b2"
         ),
     },
     "trusted_python_tool_sha256": {
@@ -35,7 +35,7 @@ EXPECTED_POLICY = {
             "f64e579546bb49c22cdc092cae63d297d846e7e0d31aa46a91bddacc20b69092"
         ),
         "scripts/validate_m1_03_acceptance.py": (
-            "3f1c5baae758cc063909acb516975ba397b0bc7f1331d22f60d9d1bef0269384"
+            "f2398fc7b1f83180ac451642288f47900896b47f3be7da691e8405feb4394bb6"
         ),
         "scripts/validate_m1_04_acceptance.py": (
             "67eefbf1db0b90cf172e627ad9c21a1a6641d8231500504d7f3b3e9f55d93add"
@@ -159,6 +159,72 @@ def product_go_sources(root: Path) -> dict[str, str]:
     }
 
 
+_TCP_ENCODE = "return encodeTCPADU(transactionID, unitID, pdu)"
+_RTU_ENCODE = "return encodeRTUADU(unitID, pdu)"
+_EXPECTED_WRITE_SITES = [
+    ("rtu_serial.go", "return backend.Write(ctx, frame)"),
+    ("rtu_serial_linux.go", "written, err := backend.file.Write(frame)"),
+    ("tcp_transport.go", "written, writeErr := transport.conn.Write(adu)"),
+]
+_EXPECTED_TCP_ENCODERS = [
+    ("private_function.go", _TCP_ENCODE),
+    ("register_write.go", _TCP_ENCODE),
+    ("register_write.go", _TCP_ENCODE),
+    ("register_write.go", _TCP_ENCODE),
+    ("register_write.go", _TCP_ENCODE),
+    ("register_write.go", _TCP_ENCODE),
+    ("tcp_adu.go", _TCP_ENCODE),
+    ("tcp_adu.go", _TCP_ENCODE),
+    ("tcp_adu.go", "func encodeTCPADU("),
+]
+_EXPECTED_RTU_ENCODERS = [
+    ("private_function.go", _RTU_ENCODE),
+    ("register_write.go", _RTU_ENCODE),
+    ("register_write.go", _RTU_ENCODE),
+    ("register_write.go", _RTU_ENCODE),
+    ("register_write.go", _RTU_ENCODE),
+    ("register_write_rtu.go", "frame, err := encodeRTUADU(unit, pdu)"),
+    ("rtu_adu.go", _RTU_ENCODE),
+    ("rtu_adu.go", _RTU_ENCODE),
+    ("rtu_adu.go", "func encodeRTUADU(unitID byte, pdu []byte) ([]byte, error) {"),
+]
+_EXPECTED_FUNCTION_CODES = {
+    "FunctionReadHoldingRegisters": 3,
+    "FunctionReadInputRegisters": 4,
+    "FunctionEncapsulatedInterface": 43,
+    "FunctionWriteSingleCoil": 5,
+    "FunctionWriteSingleRegister": 6,
+    "FunctionWriteMultipleCoils": 15,
+    "FunctionWriteMultipleRegisters": 16,
+}
+_EXPECTED_BYTE_APIS = {
+    "device_id.go": ["EncodePDU"],
+    "pdu.go": ["EncodePDU"],
+    "private_function.go": [
+        "Begin", "Bytes", "Bytes", "EncodePDU", "EncodeRTUPrivateFunctionADU",
+        "EncodeTCPPrivateFunctionADU", "Payload", "Payload", "Payload",
+    ],
+    "register_write.go": [
+        "EncodeRTUWriteMultipleCoilsADU", "EncodeRTUWriteMultipleRegistersADU",
+        "EncodeRTUWriteSingleCoilADU", "EncodeRTUWriteSingleRegisterADU",
+        "EncodeTCPWriteMultipleCoilsADU", "EncodeTCPWriteMultipleRegistersADU",
+        "EncodeTCPWriteSingleCoilADU", "EncodeTCPWriteSingleRegisterADU",
+    ],
+    "rtu_adu.go": [
+        "Bytes", "Bytes", "Bytes", "EncodeRTUDeviceIDAccessADU", "EncodeRTUReadADU", "PDU",
+    ],
+    "runtime_acquisition.go": [
+        "GobEncode", "GobEncode", "GobEncode", "MarshalBinary", "MarshalBinary",
+        "MarshalBinary", "MarshalJSON", "MarshalJSON", "MarshalJSON", "MarshalJSON",
+        "MarshalJSON", "MarshalText", "MarshalText",
+    ],
+    "runtime_normalization.go": ["AppendJSON", "Bytes", "MarshalJSON"],
+    "tcp_adu.go": ["Bytes", "EncodeTCPDeviceIDAccessADU", "EncodeTCPReadADU", "PDU"],
+    "tcp_owner.go": ["Bytes"],
+}
+_EXPECTED_PDU_LITERALS = {"device_id.go": 1, "pdu.go": 1, "register_write.go": 2}
+
+
 def validate_read_only_wire_surface(root: Path) -> None:
     sources = product_go_sources(root)
     output_call = re.compile(
@@ -172,11 +238,7 @@ def validate_read_only_wire_surface(root: Path) -> None:
         for line in source.splitlines()
         if output_call.search(line)
     ]
-    if write_sites != [
-        ("rtu_serial.go", "return backend.Write(ctx, frame)"),
-        ("rtu_serial_linux.go", "written, err := backend.file.Write(frame)"),
-        ("tcp_transport.go", "written, writeErr := transport.conn.Write(adu)"),
-    ]:
+    if write_sites != _EXPECTED_WRITE_SITES:
         raise PolicyError(f"unexpected product write sites: {write_sites}")
 
     raw_encoder_sites = [
@@ -185,15 +247,8 @@ def validate_read_only_wire_surface(root: Path) -> None:
         for line in source.splitlines()
         if re.search(r"\bencodeTCPADU\s*\(", line)
     ]
-    if raw_encoder_sites != [
-        ("private_function.go", "return encodeTCPADU(transactionID, unitID, pdu)"),
-        ("tcp_adu.go", "return encodeTCPADU(transactionID, unitID, pdu)"),
-        ("tcp_adu.go", "return encodeTCPADU(transactionID, unitID, pdu)"),
-        ("tcp_adu.go", "func encodeTCPADU("),
-    ]:
-        raise PolicyError(
-            f"unexpected raw TCP encoder sites: {raw_encoder_sites}"
-        )
+    if raw_encoder_sites != _EXPECTED_TCP_ENCODERS:
+        raise PolicyError(f"unexpected raw TCP encoder sites: {raw_encoder_sites}")
 
     raw_rtu_encoder_sites = [
         (relative, line.strip())
@@ -201,15 +256,8 @@ def validate_read_only_wire_surface(root: Path) -> None:
         for line in source.splitlines()
         if re.search(r"\bencodeRTUADU\s*\(", line)
     ]
-    if raw_rtu_encoder_sites != [
-        ("private_function.go", "return encodeRTUADU(unitID, pdu)"),
-        ("rtu_adu.go", "return encodeRTUADU(unitID, pdu)"),
-        ("rtu_adu.go", "return encodeRTUADU(unitID, pdu)"),
-        ("rtu_adu.go", "func encodeRTUADU(unitID byte, pdu []byte) ([]byte, error) {"),
-    ]:
-        raise PolicyError(
-            f"unexpected raw RTU encoder sites: {raw_rtu_encoder_sites}"
-        )
+    if raw_rtu_encoder_sites != _EXPECTED_RTU_ENCODERS:
+        raise PolicyError(f"unexpected raw RTU encoder sites: {raw_rtu_encoder_sites}")
 
     function_codes: dict[str, int] = {}
     declaration = re.compile(
@@ -220,12 +268,7 @@ def validate_read_only_wire_surface(root: Path) -> None:
             match = declaration.match(line)
             if match:
                 function_codes[match.group(1)] = int(match.group(2), 0)
-    expected_codes = {
-        "FunctionReadHoldingRegisters": 3,
-        "FunctionReadInputRegisters": 4,
-        "FunctionEncapsulatedInterface": 43,
-    }
-    if function_codes != expected_codes:
+    if function_codes != _EXPECTED_FUNCTION_CODES:
         raise PolicyError(f"unexpected function-code declarations: {function_codes}")
 
     byte_api_pattern = re.compile(
@@ -238,53 +281,7 @@ def validate_read_only_wire_surface(root: Path) -> None:
         for relative, source in sources.items()
         if byte_api_pattern.search(source)
     }
-    expected_byte_apis = {
-        "device_id.go": ["EncodePDU"],
-        "pdu.go": ["EncodePDU"],
-        "private_function.go": [
-            "Begin",
-            "Bytes",
-            "Bytes",
-            "EncodePDU",
-            "EncodeRTUPrivateFunctionADU",
-            "EncodeTCPPrivateFunctionADU",
-            "Payload",
-            "Payload",
-            "Payload",
-        ],
-        "rtu_adu.go": [
-            "Bytes",
-            "Bytes",
-            "Bytes",
-            "EncodeRTUDeviceIDAccessADU",
-            "EncodeRTUReadADU",
-            "PDU",
-        ],
-        "runtime_acquisition.go": [
-            "GobEncode",
-            "GobEncode",
-            "GobEncode",
-            "MarshalBinary",
-            "MarshalBinary",
-            "MarshalBinary",
-            "MarshalJSON",
-            "MarshalJSON",
-            "MarshalJSON",
-            "MarshalJSON",
-            "MarshalJSON",
-            "MarshalText",
-            "MarshalText",
-        ],
-        "runtime_normalization.go": ["AppendJSON", "Bytes", "MarshalJSON"],
-        "tcp_adu.go": [
-            "Bytes",
-            "EncodeTCPDeviceIDAccessADU",
-            "EncodeTCPReadADU",
-            "PDU",
-        ],
-        "tcp_owner.go": ["Bytes"],
-    }
-    if byte_apis != expected_byte_apis:
+    if byte_apis != _EXPECTED_BYTE_APIS:
         raise PolicyError(f"unexpected exported byte APIs: {byte_apis}")
 
     pdu_literals = {
@@ -292,7 +289,7 @@ def validate_read_only_wire_surface(root: Path) -> None:
         for relative, source in sources.items()
         if "return []byte{" in source
     }
-    if pdu_literals != {"device_id.go": 1, "pdu.go": 1}:
+    if pdu_literals != _EXPECTED_PDU_LITERALS:
         raise PolicyError(f"unexpected direct PDU emitters: {pdu_literals}")
     if "return []byte{\n\t\tbyte(request.function)," not in sources["pdu.go"]:
         raise PolicyError("register PDU does not emit its validated function")
@@ -364,6 +361,7 @@ def validate_go_packages(root: Path) -> None:
             "github.com/Project-Helianthus/helianthus-modbus/"
             "scripts/read_only_surface"
         ),
+        "github.com/Project-Helianthus/helianthus-modbus/session",
     }
     result = subprocess.run(
         ["go", "list", "-f", "{{.ImportPath}}", "./..."],

@@ -247,10 +247,11 @@ type endpointRequest struct {
 	writeCancel         context.CancelFunc
 	writeDone           chan struct{}
 	cancelPending       bool
+	registerWrite       []byte
 }
 
 func (request *endpointRequest) isDeviceID() bool {
-	return request != nil && request.group == nil
+	return request != nil && request.group == nil && len(request.registerWrite) == 0
 }
 
 type tcpRequestBackoffState struct {
@@ -317,32 +318,36 @@ type endpointPhysicalKey struct {
 
 // TCPEndpoint is the only public constructor root for the read-only TCP runtime.
 type TCPEndpoint struct {
-	mu                sync.Mutex
-	enqueueMu         sync.Mutex
-	scheduleMu        sync.Mutex
-	outcomeMu         sync.Mutex
-	config            TCPEndpointConfig
-	pool              *TCPEndpointPool
-	scheduler         *EndpointScheduler
-	backoff           *ReconnectBackoff
-	timeline          *tcpEndpointTimeline
-	connections       map[uint64]*endpointConnection
-	requests          map[uint64]*endpointRequest
-	physical          map[endpointPhysicalKey]uint64
-	retiredPhysical   map[endpointPhysicalKey]tcpEventFields
-	retryable         map[uint64]TCPRequestHandle
-	nextRequestID     uint64
-	nextDispatchID    uint64
-	reconnectRequired bool
-	reconnectReady    bool
-	reconnectWaiting  bool
-	afterSchedule     func()
-	afterWrite        func()
-	beforeOutcome     func()
-	remoteEndpoint    string
-	claimedRemote     bool
-	disableReason     string
-	closed            bool
+	mu                  sync.Mutex
+	enqueueMu           sync.Mutex
+	scheduleMu          sync.Mutex
+	outcomeMu           sync.Mutex
+	config              TCPEndpointConfig
+	pool                *TCPEndpointPool
+	scheduler           *EndpointScheduler
+	backoff             *ReconnectBackoff
+	timeline            *tcpEndpointTimeline
+	connections         map[uint64]*endpointConnection
+	requests            map[uint64]*endpointRequest
+	physical            map[endpointPhysicalKey]uint64
+	retiredPhysical     map[endpointPhysicalKey]tcpEventFields
+	retryable           map[uint64]TCPRequestHandle
+	nextRequestID       uint64
+	nextDispatchID      uint64
+	reconnectRequired   bool
+	reconnectReady      bool
+	reconnectWaiting    bool
+	afterSchedule       func()
+	afterWrite          func()
+	beforeOutcome       func()
+	remoteEndpoint      string
+	claimedRemote       bool
+	disableReason       string
+	closed              bool
+	registerWriteActive bool
+	writeRecovery       bool
+	exchangeCond        *sync.Cond
+	exchangeOnce        sync.Once
 }
 
 var tcpEndpointClaims = struct {
@@ -384,6 +389,10 @@ func (endpoint *TCPEndpoint) requestEventFields(
 	}
 	if request.isDeviceID() {
 		fields.RequestedFunction = FunctionEncapsulatedInterface
+		return fields
+	}
+	if len(request.registerWrite) > 0 {
+		fields.RequestedFunction = FunctionCode(request.registerWrite[0])
 		return fields
 	}
 	physical := request.group.PhysicalRequest()

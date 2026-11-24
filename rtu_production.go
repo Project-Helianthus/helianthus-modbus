@@ -211,71 +211,17 @@ func (e *RTUProductionEndpoint) Read(ctx context.Context, unit byte, request Rea
 }
 
 func (e *RTUProductionEndpoint) receive(ctx context.Context, unit byte, request ReadRegistersRequest) (ReadRegistersResponse, []byte, time.Duration, time.Time, error) {
-	deadline, cancel := context.WithTimeout(ctx, e.timeout)
-	defer cancel()
-	// Receipt gaps on a buffered host transport are not wire-level t1.5
-	// measurements. Permit the configured host allowance only while assembling
-	// a typed, length-bounded response; CRC and the final t3.5 guard still apply.
-	decoderTiming := e.timing
-	decoderTiming.interCharacter = e.timing.readInterCharacter
-	decoder, err := NewRTUFrameDecoder(decoderTiming)
+	raw, offset, receiptWall, err := e.receiveAcceptedFrame(ctx, request.Function(), func(raw []byte) (int, error) {
+		return rtuReadResponseLength(request, raw)
+	})
 	if err != nil {
-		return ReadRegistersResponse{}, nil, 0, time.Time{}, err
+		return ReadRegistersResponse{}, raw, offset, receiptWall, err
 	}
-	haveBytes := false
-	raw := []byte(nil)
-	receiptWall := time.Time{}
-	expectedLength := 0
-	for {
-		readCtx := deadline
-		cancelRead := func() {}
-		if haveBytes {
-			gap := e.timing.readInterCharacter
-			if expectedLength != 0 && len(raw) == expectedLength {
-				gap = e.timing.InterFrame()
-			}
-			readCtx, cancelRead = context.WithTimeout(deadline, gap)
-		}
-		v, offset, readErr := e.stream.ReadRTUByte(readCtx)
-		cancelRead()
-		if readErr == nil {
-			raw = append(raw, v)
-			if receiptWall.IsZero() {
-				receiptWall = time.Now()
-			}
-			expectedLength, err = rtuReadResponseLength(request, raw)
-			if err != nil {
-				return ReadRegistersResponse{}, raw, offset, receiptWall, err
-			}
-			if err := decoder.FeedByte(offset, v); err != nil {
-				return ReadRegistersResponse{}, raw, offset, receiptWall, err
-			}
-			haveBytes = true
-			continue
-		}
-		if !errors.Is(readErr, context.DeadlineExceeded) {
-			return ReadRegistersResponse{}, raw, offset, receiptWall, readErr
-		}
-		if deadline.Err() != nil {
-			return ReadRegistersResponse{}, raw, offset, receiptWall, deadline.Err()
-		}
-		if !haveBytes {
-			continue
-		}
-		if expectedLength == 0 || len(raw) != expectedLength {
-			return ReadRegistersResponse{}, raw, offset, receiptWall, protocolError(ErrorMalformedResponse, request.Function(), 0, "rtu_read_response_length", len(raw))
-		}
-		frame, endErr := decoder.EndFrame(offset)
-		if endErr != nil {
-			return ReadRegistersResponse{}, raw, offset, receiptWall, endErr
-		}
-		raw = frame.Bytes()
-		decoded, decodeErr := DecodeRTUReadResponseADU(unit, request, raw)
-		if decodeErr != nil {
-			return ReadRegistersResponse{}, raw, offset, receiptWall, decodeErr
-		}
-		return decoded.Response(), raw, offset, receiptWall, nil
+	decoded, decodeErr := DecodeRTUReadResponseADU(unit, request, raw)
+	if decodeErr != nil {
+		return ReadRegistersResponse{}, raw, offset, receiptWall, decodeErr
 	}
+	return decoded.Response(), raw, offset, receiptWall, nil
 }
 
 // rtuReadResponseLength uses the public FC03/FC04 response layout: address,

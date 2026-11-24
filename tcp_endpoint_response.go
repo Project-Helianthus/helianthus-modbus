@@ -285,7 +285,7 @@ func (endpoint *TCPEndpoint) Read(
 				}
 			} else {
 				views, err :=
-					request.group.ReplaySuccessfulResponse(response)
+					endpoint.replayOwnedResponse(request, response)
 				batch.Views = append(batch.Views, views...)
 				replayErr = errors.Join(replayErr, err)
 			}
@@ -298,7 +298,7 @@ func (endpoint *TCPEndpoint) Read(
 			} else {
 				replayErr = errors.Join(
 					replayErr,
-					request.group.Fail(response),
+					endpoint.failOwnedResponse(request, response),
 				)
 			}
 		}

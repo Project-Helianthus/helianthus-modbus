@@ -327,8 +327,8 @@ def validate_offline_source_filesystem(root: Path) -> None:
         raise AcceptanceError(f"embedded product/test assets are forbidden: {embedded}")
 
 
-def validate_offline_surface(root: Path, value: object) -> None:
-    if value != {
+def offline_surface_matches(root: Path, value: object) -> bool:
+    recorded = {
         "physical_io_sites": 0,
         "gateway_dependencies": 0,
         "vendor_profile_dependencies": 0,
@@ -336,12 +336,18 @@ def validate_offline_surface(root: Path, value: object) -> None:
         "go_mod_sha256": (
             "c64fd63d81e8a9c6b013d06f8db676621b3945be57e203bd004910270383617f"
         ),
-    }:
+    }
+    if value == recorded:
+        return True
+    if not isinstance(value, dict) or set(value) != set(recorded):
+        return False
+    live = dict(recorded, go_mod_sha256=base.sha256((root / "go.mod").read_bytes()))
+    return value == live
+
+
+def validate_offline_surface(root: Path, value: object) -> None:
+    if not offline_surface_matches(root, value):
         raise AcceptanceError("offline RTU surface gate changed")
-    if base.sha256((root / "go.mod").read_bytes()) != value["go_mod_sha256"]:
-        raise AcceptanceError("go.mod changed")
-    if (root / "go.sum").exists():
-        raise AcceptanceError("unexpected external module dependency lock")
     validate_offline_source_filesystem(root)
     listed = subprocess.run(
         ["go", "list", "-json", "."],

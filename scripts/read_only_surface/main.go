@@ -134,17 +134,8 @@ func main() {
 					}
 					if identifier, ok := value.Fun.(*ast.Ident); ok &&
 						identifier.Name == "encodeTCPADU" {
-						allowed := (base == "tcp_adu.go" &&
-							(function.Name.Name == "EncodeTCPReadADU" ||
-								function.Name.Name == "EncodeTCPDeviceIDAccessADU")) ||
-							(base == "private_function.go" &&
-								function.Name.Name == "EncodeTCPPrivateFunctionADU")
-						if !allowed {
-							fail(
-								"%s: raw TCP encoder called from %s",
-								location(fset, value),
-								function.Name.Name,
-							)
+						if !rawTCPEncoderAllowed(base, function.Name.Name) {
+							fail("%s: raw TCP encoder called from %s", location(fset, value), function.Name.Name)
 						}
 						rawEncoderCalls++
 					}
@@ -176,23 +167,17 @@ func main() {
 		}
 	}
 	expectedConnCalls := map[string]int{
-		"writeReservationUntil/SetWriteDeadlineCapability": 1,
-		"writeCoalescedUntil/SetWriteDeadlineCapability":   1,
-		"performInvokedWrite/Write":                        1,
-		"readResponsesUntil/SetReadDeadlineCapability":     1,
-		"readResponsesUntil/Read":                          1,
-		"closeTerminal/Close":                              1,
-		"closeDetached/Close":                              1,
+		"writeReservationUntil/SetWriteDeadlineCapability": 1, "writeCoalescedUntil/SetWriteDeadlineCapability": 1,
+		"performInvokedWrite/Write": 1, "readResponsesUntil/SetReadDeadlineCapability": 1,
+		"readResponsesUntil/Read": 1, "closeTerminal/Close": 1, "closeDetached/Close": 1,
 	}
 	if !equalCounts(connCallCounts, expectedConnCalls) {
 		fail("transport connection call graph changed: %v", connCallCounts)
 	}
 	expectedInternalCalls := map[string]int{
-		"WriteReservation/writeReservationUntil":    1,
-		"WriteCoalesced/writeCoalescedUntil":        1,
-		"writeReservationUntil/performInvokedWrite": 1,
-		"writeCoalescedUntil/performInvokedWrite":   1,
-		"ReadResponses/readResponsesUntil":          1,
+		"WriteReservation/writeReservationUntil": 1, "WriteCoalesced/writeCoalescedUntil": 1,
+		"writeReservationUntil/performInvokedWrite": 1, "writeCoalescedUntil/performInvokedWrite": 1,
+		"ReadResponses/readResponsesUntil": 1,
 	}
 	if !equalCounts(internalCallCounts, expectedInternalCalls) {
 		fail("transport write call graph changed: %v", internalCallCounts)
@@ -212,10 +197,25 @@ func main() {
 	if !equalCounts(aduTraceCalls, expectedADUTraceCalls) {
 		fail("encoded ADU trace dataflow changed: %v", aduTraceCalls)
 	}
-	if rawEncoderCalls != 3 {
-		fail("expected three bounded raw TCP encoder calls, found %d", rawEncoderCalls)
+	if rawEncoderCalls != 8 {
+		fail("expected eight bounded raw TCP encoder calls, found %d", rawEncoderCalls)
 	}
 	fmt.Println("Read-only AST surface passed.")
+}
+
+func rawTCPEncoderAllowed(file string, function string) bool {
+	switch file + "/" + function {
+	case "tcp_adu.go/EncodeTCPReadADU", "tcp_adu.go/EncodeTCPDeviceIDAccessADU",
+		"private_function.go/EncodeTCPPrivateFunctionADU",
+		"register_write.go/EncodeTCPWriteSingleCoilADU",
+		"register_write.go/EncodeTCPWriteSingleRegisterADU",
+		"register_write.go/EncodeTCPWriteMultipleCoilsADU",
+		"register_write.go/EncodeTCPWriteMultipleRegistersADU",
+		"register_write.go/encodePreparedTCPWrite":
+		return true
+	default:
+		return false
+	}
 }
 
 func validateDeadlineCapability(

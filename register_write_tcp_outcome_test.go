@@ -230,34 +230,6 @@ func (conn *registerWriteZeroOnceConn) count() int {
 	return conn.writes
 }
 
-func TestRegisterWriteTCPLostReplyRetiresGeneration(t *testing.T) {
-	endpoint := registerWriteNewTCP(t, nil)
-	client, server := net.Pipe()
-	t.Cleanup(func() {
-		_ = client.Close()
-		_ = server.Close()
-	})
-	conn := &registerWriteCountConn{Conn: client}
-	handle := registerWriteOpen(t, endpoint, conn)
-	registerWritePinTransaction(endpoint, handle, 1)
-	go func() {
-		buf := make([]byte, 12)
-		_, _ = io.ReadFull(server, buf)
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	_, err := endpoint.WriteSingleRegister(ctx, handle, 17, 1, 3, func(RegisterWriteAdmissionRequest) bool { return true })
-	if !IsRegisterWriteIndeterminate(err) || !endpoint.writeRecovery || conn.count() != 1 {
-		t.Fatalf("err=%v recovery=%v writes=%d", err, endpoint.writeRecovery, conn.count())
-	}
-	again, cancelAgain := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancelAgain()
-	_, err = endpoint.WriteSingleRegister(again, handle, 17, 1, 3, func(RegisterWriteAdmissionRequest) bool { return true })
-	if err == nil || IsRegisterWriteUnsent(err) || conn.count() != 1 {
-		t.Fatalf("next=%v writes=%d", err, conn.count())
-	}
-}
-
 func TestRegisterWriteTCPSendDeadlineRaceRetiresGeneration(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})

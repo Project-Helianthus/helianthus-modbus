@@ -175,7 +175,7 @@ func openRecordedPassive(t *testing.T, baud uint32, readBack func(*syscall.Termi
 			t.Errorf("close writer: %v", err)
 		}
 	})
-	dup, err := syscall.Dup(int(reader.Fd()))
+	dup, err := duplicatePipeReader(reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,6 +187,14 @@ func openRecordedPassive(t *testing.T, baud uint32, readBack func(*syscall.Termi
 	passiveSerialSystem.open = func(_ string, flags int, _ uint32) (int, error) {
 		record.calls = append(record.calls, "open")
 		record.flags = flags
+		// syscall.Open applies O_NONBLOCK before os.NewFile sees the descriptor.
+		// A blocking descriptor is not pollable, so SetReadDeadline fails.
+		if flags&syscall.O_NONBLOCK != 0 {
+			if err := syscall.SetNonblock(dup, true); err != nil {
+				_ = syscall.Close(dup)
+				return -1, err
+			}
+		}
 		return dup, nil
 	}
 	passiveSerialSystem.close = func(fd int) error {
@@ -239,4 +247,22 @@ func rateName(baud uint32) string {
 		return "legacy"
 	}
 	return "observation"
+}
+
+// duplicatePipeReader duplicates the pipe read end without File.Fd.
+// File.Fd clears O_NONBLOCK, and os.NewFile arms read deadlines only when
+// the descriptor is already non-blocking.
+func duplicatePipeReader(file *os.File) (int, error) {
+	raw, err := file.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var dup int
+	var dupErr error
+	if err := raw.Control(func(fd uintptr) {
+		dup, dupErr = syscall.Dup(int(fd))
+	}); err != nil {
+		return 0, err
+	}
+	return dup, dupErr
 }

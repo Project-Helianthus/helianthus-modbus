@@ -20,8 +20,11 @@ discovery, vendor selection, operation admission, or hardware-qualified claim.
 `OpenRTUProductionEndpoint` is the separate opt-in production-path root for
 already-admitted FC03/FC04 reads. It owns one configured stream, one in-flight
 exchange, immutable request/response ADU evidence, generation fencing, and
-currentness. It accepts no profile, vendor codec, scan, broadcast, Modbus write, or
-unqualified operation. Its public contract is
+currentness. It accepts no profile, vendor codec, scan, broadcast, or
+unqualified operation. `WriteSingleCoil`, `WriteSingleRegister`,
+`WriteMultipleCoils`, and `WriteMultipleRegisters` carry function codes 5, 6,
+15, and 16 on that endpoint. Each call takes an admission callback, and a
+callback that does not admit the operation sends nothing. Its public contract is
 [`docs-modbus#146`](https://github.com/Project-Helianthus/helianthus-docs-modbus/issues/146),
 merged at `35151979c8561d5dc4215030899277aec36d2f9f`; offline validation is
 not physical qualification, device compatibility, or support.
@@ -87,8 +90,9 @@ wire timing, and no duration is a device fact. The exchange shares the read
 path's single in-flight slot, generation, and fence, and it transmits nothing
 else.
 
-`NewTCPEndpoint` is the single public construction root for the current
-read-only FC03/FC04 and FC2B/MEI type 0x0E runtime. It owns the connection
+`NewTCPEndpoint` is the single public construction root for the FC03/FC04,
+FC2B/MEI type 0x0E, and function 5, 6, 15, and 16 runtime. The same four write
+methods take an admission callback and send nothing when it refuses. It owns the connection
 pool, scheduler, transaction owners, reconnect backoff, monotonic clock, and
 replay event sequence. The lower-level runtime components cannot be
 constructed independently by package consumers. Device Identification
@@ -179,14 +183,40 @@ milestone.
 
 ## Phase-One Boundary
 
-Phase one is read-only at the composed endpoint boundary. Its complete
-implemented standard-PDU operation allowlist is:
+The composed endpoint carries the read functions and the four Modbus write
+functions. Its standard-PDU operation allowlist is:
 
 - FC03, Read Holding Registers;
 - FC04, Read Input Registers;
+- FC05, Write Single Coil;
+- FC06, Write Single Register;
+- FC15, Write Multiple Coils;
+- FC16, Write Multiple Registers;
 - FC2B/MEI type 0x0E, Read Device Identification.
 
-This list is the standard-PDU boundary for phase one. The package also carries
+A write runs on the read path's ownership, deadline, and generation fence. The
+caller supplies an admission callback for that operation; a refusal sends
+nothing. The normal reply is the echo defined for that function and is returned
+as the acknowledgement. An exception response is the device's rejection and
+carries the exception code. A write that may have been sent and receives no
+correlated terminal reply is indeterminate, and that generation is retired
+before another operation is dispatched. `IsRegisterWriteUnsent` reports the
+proven-unsent result. `IsRegisterWriteIndeterminate` reports the indeterminate
+result. Which register is written, and with
+which value, is the caller's decision.
+
+## Session
+
+The `session` package holds the vendor-neutral generation fence and the
+receive-only serial opener. `NewEndpointSession` takes the caller's generation
+and owner-closed flag. `Check` refuses a closed session, a closed owner, or a
+changed generation, in that order. `Close` marks only the session closed.
+`SessionTimeout` keeps the transaction deadline inside the caller's deadline,
+using `SessionDeadlineMargin`. `OpenPassiveSerial` opens a receive-only
+`ByteSource` at 9600 or 115200. `ByteSource` has `ReceiveByte` and `Close` and
+has no write method. Any other rate opens nothing.
+
+This list is the standard-PDU boundary for these operations. The package also carries
 bounded, raw private-function PDUs for a registry-selected codec. Their
 function-code byte and payload have no vendor, operation, or write/read
 meaning in this repository; normal-response payloads remain raw and exception
@@ -197,8 +227,9 @@ Private-function framing is not a live operation-admission API. Composition
 must first select exactly one qualified profile for an endpoint and unit, then
 allow only that profile's explicitly read-only operation to construct a raw
 request. Missing, ambiguous, mismatched, or non-read-only profile admission is
-`no-send`. Standard write PDU support remains out of scope and requires
-separate safety work and action-time confirmation before any live mutation.
+`no-send`. The four standard write functions above are active on a configured
+endpoint: a refused admission sends nothing, and the transport adds no further
+confirmation step.
 
 M1-02 owns the aggregate FC03/FC04 endpoint. M1-04 owns bounded FC2B/MEI type
 0x0E endpoint execution without exposing a lower-level socket bypass.

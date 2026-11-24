@@ -6,11 +6,11 @@
     "scripts/acceptance_evidence/doc.go": "782265598efd135fec2ca6b2bbd3c3dccae77383e51992f15b9d134b4cf989d3",
     "scripts/acceptance_evidence/main.go": "903cfc5df5569c316186032ab2da644dcb664a51548b064e3d3e67c945b96880",
     "scripts/read_only_surface/doc.go": "347a388e7438cd5234423bab6d561960b87e50f870cd1651a06905b506a9a877",
-    "scripts/read_only_surface/main.go": "b09dc5aadbc83a4b34636ebb6fc7d695c56738cc5ec6151af23cc49e949c4643"
+    "scripts/read_only_surface/main.go": "ac4488f126b9cf096e867cb48a718553764f180072b221a592624677f4fb92b2"
   },
   "trusted_python_tool_sha256": {
     "scripts/validate_m1_02_acceptance.py": "f64e579546bb49c22cdc092cae63d297d846e7e0d31aa46a91bddacc20b69092",
-    "scripts/validate_m1_03_acceptance.py": "3f1c5baae758cc063909acb516975ba397b0bc7f1331d22f60d9d1bef0269384",
+    "scripts/validate_m1_03_acceptance.py": "f2398fc7b1f83180ac451642288f47900896b47f3be7da691e8405feb4394bb6",
     "scripts/validate_m1_04_acceptance.py": "67eefbf1db0b90cf172e627ad9c21a1a6641d8231500504d7f3b3e9f55d93add",
     "scripts/validate_m1_06_conformance.py": "8b22bfcfccecc23e6aa0c9c4661a0ca6d98f45f7813afca9e78c1af9a4b544d6"
   },

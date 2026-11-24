@@ -21,6 +21,7 @@ type requestKind byte
 const (
 	requestRead requestKind = iota + 1
 	requestDeviceID
+	requestRegisterWrite
 )
 
 type requestState byte
@@ -41,6 +42,7 @@ type ownedRequest struct {
 	read              ReadRegistersRequest
 	deviceID          DeviceIDRequest
 	deviceIDDecoding  DeviceIDDecoding
+	registerPDU       []byte
 	state             requestState
 	deadlineOffset    time.Duration
 }
@@ -495,10 +497,7 @@ func (owner *TCPConnectionOwner) reserve(
 	}
 	physicalRequestID := owner.nextPhysicalRequestID
 	owner.nextPhysicalRequestID++
-	function := read.Function()
-	if kind == requestDeviceID {
-		function = FunctionEncapsulatedInterface
-	}
+	function := reservationFunction(kind, read)
 	owned := &ownedRequest{
 		transactionID:     transactionID,
 		physicalRequestID: physicalRequestID,
@@ -725,7 +724,8 @@ func (owner *TCPConnectionOwner) abandonExpired(
 			deadlineOffset:    request.deadlineOffset,
 		}
 		expired = append(expired, reservation)
-		if len(owner.tombstones) >= owner.limits.MaxTombstones {
+		if registerWriteExpiryCloses(request) ||
+			len(owner.tombstones) >= owner.limits.MaxTombstones {
 			copy := *request
 			owner.closingTombstone = &copy
 			delete(owner.inFlight, transactionID)
@@ -804,7 +804,8 @@ func (owner *TCPConnectionOwner) AbandonAfterWrite(
 	}
 	request, err := owner.requestFor(reservation, requestWaiting)
 	if err == nil {
-		if len(owner.tombstones) >= owner.limits.MaxTombstones {
+		if registerWriteExpiryCloses(request) ||
+			len(owner.tombstones) >= owner.limits.MaxTombstones {
 			copy := *request
 			owner.closingTombstone = &copy
 			owner.pendingFailures = append(
@@ -986,21 +987,7 @@ func (owner *TCPConnectionOwner) encodeReservation(
 	if err != nil {
 		return nil, reservationWireIdentity{}, err
 	}
-	identity := wireIdentityFor(request)
-	if request.kind == requestRead {
-		adu, encodeErr := EncodeTCPReadADU(
-			request.transactionID,
-			request.unitID,
-			request.read,
-		)
-		return adu, identity, encodeErr
-	}
-	adu, encodeErr := EncodeTCPDeviceIDAccessADU(
-		request.transactionID,
-		request.unitID,
-		request.deviceID,
-	)
-	return adu, identity, encodeErr
+	return encodeOwnedReservation(request)
 }
 
 func (owner *TCPConnectionOwner) reservationWireIdentity(
@@ -1229,13 +1216,7 @@ func validateOwnedResponse(
 		}
 		return decodedOwnedResponse{segment: &segment}, nil
 	default:
-		return decodedOwnedResponse{}, protocolError(
-			ErrorMalformedResponse,
-			request.function,
-			FunctionCode(pdu[0]),
-			"request_kind",
-			-1,
-		)
+		return validateExtraOwnedResponse(request, pdu)
 	}
 }
 
@@ -1294,14 +1275,7 @@ func (owner *TCPConnectionOwner) wireProvenance(
 	if len(adu.pdu) > 0 {
 		provenance.ReceivedFunction = FunctionCode(adu.pdu[0])
 	}
-	if request.kind == requestRead {
-		provenance.Table = request.read.Table()
-		provenance.Offset = request.read.Offset()
-		provenance.Quantity = request.read.Quantity()
-	} else {
-		provenance.DeviceIDAccess = request.deviceID.Access()
-		provenance.DeviceIDObjectID = request.deviceID.ObjectID()
-	}
+	applyOwnedProvenance(&provenance, request)
 	return provenance
 }
 

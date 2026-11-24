@@ -258,11 +258,7 @@ func (endpoint *TCPEndpoint) OpenConnection(
 		transport: transport,
 		handle:    handle,
 	}
-	reconnected := endpoint.reconnectRequired
-	if endpoint.reconnectRequired {
-		endpoint.reconnectRequired = false
-		endpoint.reconnectReady = false
-	}
+	reconnected := endpoint.finishReconnectLocked()
 	endpoint.backoff.Connected()
 	endpoint.mu.Unlock()
 	if reconnected {

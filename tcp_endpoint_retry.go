@@ -195,18 +195,7 @@ func (endpoint *TCPEndpoint) terminalizeRetryable(
 }
 
 func (endpoint *TCPEndpoint) removeRequestLocked(requestID uint64) {
-	request := endpoint.requests[requestID]
-	if request == nil {
-		return
-	}
-	delete(endpoint.requests, requestID)
-	endpoint.timeline.forgetEnqueue(requestID)
-	if request.physicalRequestID != 0 {
-		delete(endpoint.physical, endpointPhysicalKey{
-			connectionID:      request.connectionID,
-			physicalRequestID: request.physicalRequestID,
-		})
-	}
+	endpoint.deleteRequestLocked(requestID)
 }
 
 func (endpoint *TCPEndpoint) dropConnection(connectionID uint64) {

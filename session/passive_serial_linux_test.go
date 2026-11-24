@@ -22,7 +22,11 @@ func TestOpenPassiveSerialRecordsDonorSettings(t *testing.T) {
 			if source.err != nil || source.stream == nil {
 				t.Fatalf("open error = %v", source.err)
 			}
-			defer source.stream.Close()
+			defer func() {
+				if err := source.stream.Close(); err != nil {
+					t.Errorf("close byte source: %v", err)
+				}
+			}()
 			writer := source.writer
 			payload := []byte{0x41, 0x42}
 			if _, err := writer.Write(payload); err != nil {
@@ -121,7 +125,9 @@ func TestOpenPassiveSerialConfigurationFailures(t *testing.T) {
 				t.Fatalf("calls = %v, want %s", opened.calls, tc.want)
 			}
 			if opened.stream != nil {
-				opened.stream.Close()
+				if err := opened.stream.Close(); err != nil {
+					t.Errorf("close byte source: %v", err)
+				}
 			}
 		})
 	}
@@ -162,8 +168,12 @@ func openRecordedPassive(t *testing.T, baud uint32, readBack func(*syscall.Termi
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		reader.Close()
-		writer.Close()
+		if err := reader.Close(); err != nil {
+			t.Errorf("close reader: %v", err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Errorf("close writer: %v", err)
+		}
 	})
 	dup, err := syscall.Dup(int(reader.Fd()))
 	if err != nil {

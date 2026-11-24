@@ -19,10 +19,6 @@ type ByteSource interface {
 	Close() error
 }
 
-func passiveRate(baud uint32) bool {
-	return baud == 9600 || baud == 115200
-}
-
 func passiveRateRejected() error {
 	return errors.New("receive-only serial rate rejected")
 }

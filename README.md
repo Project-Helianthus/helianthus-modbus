@@ -261,8 +261,12 @@ failed attempt. A provable zero-byte write may re-enter the fair queue without
 reconnect backoff. Any possibly transmitted write invalidates the socket and
 requires endpoint-owned backoff before retry on a new generation. Canceling
 the last retry does not bypass that endpoint recovery debt; the terminal handle
-remains a bounded recovery-only token until backoff completes. Per-dependent
-cancellation narrows the retained register-read plan, so retry cannot revive a
+remains a bounded recovery-only token until backoff completes. An indeterminate
+standalone register write makes its recovery authorization available through
+`WaitReconnect` with a zero request handle. That call waits for the endpoint's
+existing backoff so a new socket may admit new operations. The original write
+has a terminal outcome and is never replayed. Per-dependent cancellation
+narrows the retained register-read plan, so retry cannot revive a
 cancelled logical view. `Close` terminalizes active and retryable work, retires
 every socket, and is idempotent.
 

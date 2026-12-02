@@ -147,7 +147,7 @@ func (endpoint *TCPEndpoint) exchangeRegisterWrite(
 	if !admission(describe(name, generation)) {
 		return nil, registerWriteNotAdmitted(FunctionCode(pdu[0]))
 	}
-	dispatch, err := endpoint.stageRegisterWrite(connection, generation, unit, pdu)
+	dispatch, handle, err := endpoint.stageRegisterWrite(connection, generation, unit, pdu)
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +156,7 @@ func (endpoint *TCPEndpoint) exchangeRegisterWrite(
 	if sendErr != nil {
 		if fence {
 			retired = true
-			endpoint.retireRegisterWrite(connection.connectionID)
+			endpoint.retireRegisterWrite(connection.connectionID, handle)
 			return nil, errRegisterWriteIndeterminate
 		}
 		return nil, sendErr
@@ -168,7 +168,7 @@ func (endpoint *TCPEndpoint) exchangeRegisterWrite(
 			return nil, readErr
 		}
 		retired = true
-		endpoint.retireRegisterWrite(connection.connectionID)
+		endpoint.retireRegisterWrite(connection.connectionID, handle)
 		return nil, errRegisterWriteIndeterminate
 	}
 	return reply, nil

@@ -347,6 +347,7 @@ type TCPEndpoint struct {
 	closed              bool
 	registerWriteActive bool
 	writeRecovery       bool
+	writeRecoveryHandle TCPRequestHandle
 	exchangeCond        *sync.Cond
 	exchangeOnce        sync.Once
 }

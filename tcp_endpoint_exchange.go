@@ -21,6 +21,7 @@ func (endpoint *TCPEndpoint) finishReconnectLocked() bool {
 		endpoint.reconnectRequired = false
 		endpoint.reconnectReady = false
 		endpoint.writeRecovery = false
+		endpoint.writeRecoveryHandle = TCPRequestHandle{}
 	}
 	return reconnected
 }
@@ -106,7 +107,7 @@ func (endpoint *TCPEndpoint) endRegisterWrite() {
 	endpoint.mu.Unlock()
 }
 
-func (endpoint *TCPEndpoint) retireRegisterWrite(connectionID uint64) {
+func (endpoint *TCPEndpoint) retireRegisterWrite(connectionID uint64, handle TCPRequestHandle) {
 	endpoint.mu.Lock()
 	endpoint.registerWriteActive = false
 	endpoint.writeRecovery = true
@@ -120,6 +121,26 @@ func (endpoint *TCPEndpoint) retireRegisterWrite(connectionID uint64) {
 		_, _ = connection.transport.closeTerminal()
 	}
 	endpoint.dropConnection(connectionID)
+	endpoint.mu.Lock()
+	defer endpoint.mu.Unlock()
+	if !endpoint.closed && endpoint.writeRecovery {
+		// The write disposition is terminal. This handle owns only the
+		// existing socket-recovery backoff, with no request to retry.
+		handle.backoff = &tcpRequestBackoffState{lifecycle: tcpRequestTerminal, requiresBackoff: true}
+		endpoint.writeRecoveryHandle = handle
+	}
+}
+
+func (endpoint *TCPEndpoint) reconnectHandle(handle TCPRequestHandle) TCPRequestHandle {
+	if endpoint == nil || handle != (TCPRequestHandle{}) {
+		return handle
+	}
+	endpoint.mu.Lock()
+	defer endpoint.mu.Unlock()
+	if endpoint.closed || endpoint.reconnectReady {
+		return handle
+	}
+	return endpoint.writeRecoveryHandle
 }
 
 func (endpoint *TCPEndpoint) waitIdleWriteLocked(ctx context.Context) error {
@@ -175,30 +196,27 @@ func (endpoint *TCPEndpoint) stageRegisterWrite(
 	generation uint64,
 	unit byte,
 	pdu []byte,
-) (TCPDispatch, error) {
+) (TCPDispatch, TCPRequestHandle, error) {
 	deadline, ok := endpoint.operationDeadline(endpoint.config.Clock.Now())
 	if !ok {
-		return TCPDispatch{}, protocolError(ErrorInvalidRequest, 0, 0, "operation_deadline", -1)
+		return TCPDispatch{}, TCPRequestHandle{}, protocolError(ErrorInvalidRequest, 0, 0, "operation_deadline", -1)
 	}
 	endpoint.mu.Lock()
 	defer endpoint.mu.Unlock()
 	conn, found := endpoint.connectionLocked(connection)
 	if !found || conn.handle.generation != generation || endpoint.writeRecovery {
-		return TCPDispatch{}, invalidConnectionHandle()
+		return TCPDispatch{}, TCPRequestHandle{}, invalidConnectionHandle()
 	}
 	if endpoint.nextRequestID == 0 || endpoint.nextDispatchID == 0 {
-		return TCPDispatch{}, protocolError(ErrorInvalidRange, 0, 0, "request_identity", -1)
+		return TCPDispatch{}, TCPRequestHandle{}, protocolError(ErrorInvalidRange, 0, 0, "request_identity", -1)
 	}
 	requestID := endpoint.nextRequestID
 	endpoint.nextRequestID++
 	dispatchID := endpoint.nextDispatchID
 	endpoint.nextDispatchID++
+	handle := TCPRequestHandle{endpoint: endpoint, requestID: requestID, deadlineOffset: deadline}
 	endpoint.requests[requestID] = &endpointRequest{
-		handle: TCPRequestHandle{
-			endpoint:       endpoint,
-			requestID:      requestID,
-			deadlineOffset: deadline,
-		},
+		handle:              handle,
 		connectionID:        conn.handle.connectionID,
 		transportGeneration: conn.handle.generation,
 		unitID:              unit,
@@ -207,7 +225,7 @@ func (endpoint *TCPEndpoint) stageRegisterWrite(
 		dispatchID:          dispatchID,
 		registerWrite:       append([]byte(nil), pdu...),
 	}
-	return TCPDispatch{endpoint: endpoint, dispatchID: dispatchID, requestID: requestID}, nil
+	return TCPDispatch{endpoint: endpoint, dispatchID: dispatchID, requestID: requestID}, handle, nil
 }
 
 func (endpoint *TCPEndpoint) readRegisterWrite(

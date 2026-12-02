@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- After an indeterminate standalone TCP register write, callers can use a zero
+  request handle with `WaitReconnect` to consume the endpoint's socket-recovery
+  backoff. The write remains terminal and is never replayed.
+
 - The production endpoint can opt into an activation echo. The caller supplies
   opaque greeting, confirmation, and refusal sequences, an upstream admission,
   and bounds for echoes, host-side turnaround, window, and capture. The zero

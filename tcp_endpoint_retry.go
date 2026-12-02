@@ -889,13 +889,13 @@ func effectiveRequestDeadlineLocked(
 	return handle.deadlineOffset - handle.backoff.clockDebt, true
 }
 
-// WaitReconnect applies endpoint-owned jitter/backoff to the same deadline.
+// WaitReconnect applies owned backoff. A zero handle selects outstanding write recovery.
 func (endpoint *TCPEndpoint) WaitReconnect(
 	ctx context.Context,
 	handle TCPRequestHandle,
 	waiter DelayWaiter,
 ) error {
-	if endpoint == nil ||
+	if handle = endpoint.reconnectHandle(handle); endpoint == nil ||
 		ctx == nil ||
 		waiter == nil ||
 		handle.endpoint != endpoint ||

@@ -14,9 +14,9 @@ func TestRegisterWriteTCPRecoveryWithoutQueuedRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer endpoint.Close()
+	t.Cleanup(func() { _ = endpoint.Close() })
 	client, server := net.Pipe()
-	defer server.Close()
+	t.Cleanup(func() { _ = server.Close() })
 	conn := &registerWriteCountConn{Conn: client}
 	before := registerWriteOpen(t, endpoint, conn)
 	captured := registerWriteCaptureTCP(server, 15, nil)
@@ -34,7 +34,7 @@ func TestRegisterWriteTCPRecoveryWithoutQueuedRead(t *testing.T) {
 	}
 
 	replacement, peer := net.Pipe()
-	defer peer.Close()
+	t.Cleanup(func() { _ = peer.Close() })
 	nextConn := &registerWriteCountConn{Conn: replacement}
 	var protocolErr *ProtocolError
 	if _, err := endpoint.openTestConnection(nextConn); !errors.As(err, &protocolErr) || protocolErr.Field != "reconnect_backoff" {

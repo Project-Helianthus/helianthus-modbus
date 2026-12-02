@@ -3,7 +3,6 @@ package modbus
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"testing"
 	"time"
@@ -77,7 +76,7 @@ func TestTCPEndpointDialConnectionServesRead(t *testing.T) {
 	}
 }
 
-func TestTCPEndpointDialConnectionClosesRejectedConnection(t *testing.T) {
+func TestTCPEndpointDialConnectionRefusesFullPoolBeforeDial(t *testing.T) {
 	listener, endpoint, dialer := configuredDialEndpoint(t)
 	if _, err := dialer.DialConnection(context.Background(), time.Second); err != nil {
 		t.Fatal(err)
@@ -88,22 +87,64 @@ func TestTCPEndpointDialConnectionClosesRejectedConnection(t *testing.T) {
 	}
 	defer func() { _ = first.Close() }()
 
-	if _, err := dialer.DialConnection(context.Background(), time.Second); err == nil {
-		t.Fatal("dial unexpectedly attached past pool capacity")
+	_, err = dialer.DialConnection(context.Background(), time.Second)
+	requireDialRefusal(t, listener, err, "connections")
+	if got := endpoint.Snapshot().Resources.ActiveConnections; got != 1 {
+		t.Fatalf("active owned connections = %d, want 1", got)
 	}
-	extra, err := listener.AcceptTCP()
+}
+
+func TestTCPEndpointDialConnectionReservesPoolBeforeDial(t *testing.T) {
+	listener, endpoint, dialer := configuredDialEndpoint(t)
+	reserved, err := endpoint.reserveDial()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = extra.Close() }()
-	if err := extra.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+	defer endpoint.finishDial(reserved)
+	_, err = dialer.DialConnection(context.Background(), time.Second)
+	requireDialRefusal(t, listener, err, "connections")
+}
+
+func TestTCPEndpointDialConnectionRespectsBackoffBeforeDial(t *testing.T) {
+	listener, endpoint, dialer := configuredDialEndpoint(t)
+	endpoint.markReconnectRequired()
+	_, err := dialer.DialConnection(context.Background(), time.Second)
+	requireDialRefusal(t, listener, err, "reconnect_backoff")
+}
+
+func TestTCPEndpointDialConnectionRespectsRemoteOwnerBeforeDial(t *testing.T) {
+	listener, endpoint, _ := configuredDialEndpoint(t)
+	reserved, err := endpoint.reserveDial()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := extra.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-		t.Fatalf("rejected connection was not closed: %v", err)
+	defer endpoint.finishDial(reserved)
+	other, err := NewTCPEndpoint(endpoint.config)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := endpoint.Snapshot().Resources.ActiveConnections; got != 1 {
-		t.Fatalf("active owned connections = %d, want 1", got)
+	defer func() { _ = other.Close() }()
+	_, err = other.DialConnection(context.Background(), time.Second)
+	requireDialRefusal(t, listener, err, "endpoint_already_owned")
+}
+
+func requireDialRefusal(t *testing.T, listener *net.TCPListener, err error, field string) {
+	t.Helper()
+	var protocolErr *ProtocolError
+	if !errors.As(err, &protocolErr) || protocolErr.Field != field {
+		t.Fatalf("dial error = %v, want protocol field %s", err, field)
+	}
+	if err := listener.SetDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := listener.AcceptTCP()
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("refused dial reached the listener")
+	}
+	var timeout net.Error
+	if !errors.As(err, &timeout) || !timeout.Timeout() {
+		t.Fatalf("listener errored instead of timing out: %v", err)
 	}
 }
 

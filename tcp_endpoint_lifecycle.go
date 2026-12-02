@@ -188,6 +188,10 @@ func (endpoint *TCPEndpoint) Snapshot() TCPEndpointSnapshot {
 func (endpoint *TCPEndpoint) OpenConnection(
 	conn net.Conn,
 ) (TCPConnectionHandle, error) {
+	return endpoint.openConnection(conn, nil)
+}
+
+func (endpoint *TCPEndpoint) openConnection(conn net.Conn, dial *tcpDialReservation) (TCPConnectionHandle, error) {
 	if endpoint == nil || conn == nil {
 		return TCPConnectionHandle{}, invalidEndpointConfig()
 	}
@@ -199,24 +203,23 @@ func (endpoint *TCPEndpoint) OpenConnection(
 		return TCPConnectionHandle{}, invalidEndpointConfig()
 	}
 	endpoint.mu.Lock()
-	if endpoint.closed {
-		endpoint.mu.Unlock()
-		return TCPConnectionHandle{}, invalidEndpointConfig()
+	if dial != nil {
+		endpoint.pendingDials--
+		dial.consumed = true
 	}
-	if endpoint.reconnectRequired && !endpoint.reconnectReady {
+	if err := endpoint.connectionAdmissionLocked(); err != nil {
 		endpoint.mu.Unlock()
-		return TCPConnectionHandle{}, protocolError(
-			ErrorInvalidRequest,
-			0,
-			0,
-			"reconnect_backoff",
-			-1,
-		)
+		return TCPConnectionHandle{}, err
 	}
 	newRemoteClaim, err := endpoint.claimRemoteForConnection(conn)
 	if err != nil {
 		endpoint.mu.Unlock()
 		return TCPConnectionHandle{}, err
+	}
+	if dial == nil && endpoint.pendingDials != 0 && !endpoint.hasConnectionSlotLocked() {
+		endpoint.releaseRemoteClaimIfUnused(newRemoteClaim)
+		endpoint.mu.Unlock()
+		return TCPConnectionHandle{}, noTCPConnectionSlot()
 	}
 	lease, err := endpoint.pool.openConnection()
 	if err != nil {
@@ -225,20 +228,7 @@ func (endpoint *TCPEndpoint) OpenConnection(
 		return TCPConnectionHandle{}, err
 	}
 	owner := lease.ownerForEndpoint()
-	transport, err := newTCPTransportWithConfig(
-		conn,
-		owner,
-		TCPTransportConfig{
-			MaxBufferedBytes: endpoint.config.MaxBufferedBytes,
-			Framing:          endpoint.config.Framing,
-			RequestDeadline:  endpoint.config.MaxRequestDeadline,
-			ResponseDeadline: endpoint.config.MaxResponseDeadline,
-			Clock:            endpoint.config.Clock,
-			EventSink:        endpoint.config.EventSink,
-			timeline:         endpoint.timeline,
-			beforeClose:      endpoint.markReconnectRequired,
-		},
-	)
+	transport, err := endpoint.newConnectionTransport(conn, owner)
 	if err != nil {
 		_ = endpoint.pool.closeConnection(lease)
 		endpoint.releaseRemoteClaimIfUnused(newRemoteClaim)
@@ -258,6 +248,7 @@ func (endpoint *TCPEndpoint) OpenConnection(
 		transport: transport,
 		handle:    handle,
 	}
+	endpoint.provisionalRemote = false
 	reconnected := endpoint.finishReconnectLocked()
 	endpoint.backoff.Connected()
 	endpoint.mu.Unlock()
@@ -272,6 +263,23 @@ func (endpoint *TCPEndpoint) OpenConnection(
 		}
 	}
 	return handle, nil
+}
+
+func (endpoint *TCPEndpoint) newConnectionTransport(conn net.Conn, owner *TCPConnectionOwner) (*TCPTransport, error) {
+	return newTCPTransportWithConfig(
+		conn,
+		owner,
+		TCPTransportConfig{
+			MaxBufferedBytes: endpoint.config.MaxBufferedBytes,
+			Framing:          endpoint.config.Framing,
+			RequestDeadline:  endpoint.config.MaxRequestDeadline,
+			ResponseDeadline: endpoint.config.MaxResponseDeadline,
+			Clock:            endpoint.config.Clock,
+			EventSink:        endpoint.config.EventSink,
+			timeline:         endpoint.timeline,
+			beforeClose:      endpoint.markReconnectRequired,
+		},
+	)
 }
 
 func (endpoint *TCPEndpoint) claimRemoteForConnection(
@@ -305,6 +313,10 @@ func (endpoint *TCPEndpoint) claimRemoteForConnection(
 			-1,
 		)
 	}
+	return endpoint.claimConfiguredRemote()
+}
+
+func (endpoint *TCPEndpoint) claimConfiguredRemote() (bool, error) {
 	tcpEndpointClaims.Lock()
 	defer tcpEndpointClaims.Unlock()
 	current := tcpEndpointClaims.owners[endpoint.remoteEndpoint]
@@ -321,7 +333,6 @@ func (endpoint *TCPEndpoint) claimRemoteForConnection(
 		return false, nil
 	}
 	tcpEndpointClaims.owners[endpoint.remoteEndpoint] = endpoint
-	endpoint.claimedRemote = true
 	return true, nil
 }
 
@@ -329,12 +340,7 @@ func (endpoint *TCPEndpoint) releaseRemoteClaimIfUnused(newClaim bool) {
 	if !newClaim || len(endpoint.connections) != 0 {
 		return
 	}
-	tcpEndpointClaims.Lock()
-	if tcpEndpointClaims.owners[endpoint.remoteEndpoint] == endpoint {
-		delete(tcpEndpointClaims.owners, endpoint.remoteEndpoint)
-		endpoint.claimedRemote = false
-	}
-	tcpEndpointClaims.Unlock()
+	endpoint.releaseRemoteClaim()
 }
 
 func isConnectionClaimError(err error) bool {
@@ -465,12 +471,10 @@ func (endpoint *TCPEndpoint) Close() error {
 
 func (endpoint *TCPEndpoint) releaseRemoteClaim() {
 	tcpEndpointClaims.Lock()
-	if endpoint.claimedRemote &&
-		tcpEndpointClaims.owners[endpoint.remoteEndpoint] == endpoint {
+	if tcpEndpointClaims.owners[endpoint.remoteEndpoint] == endpoint {
 		delete(tcpEndpointClaims.owners, endpoint.remoteEndpoint)
 	}
 	tcpEndpointClaims.Unlock()
-	endpoint.claimedRemote = false
 }
 
 func invalidConnectionHandle() error {

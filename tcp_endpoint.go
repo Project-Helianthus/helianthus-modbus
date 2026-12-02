@@ -341,7 +341,8 @@ type TCPEndpoint struct {
 	afterWrite          func()
 	beforeOutcome       func()
 	remoteEndpoint      string
-	claimedRemote       bool
+	pendingDials        int
+	provisionalRemote   bool
 	disableReason       string
 	closed              bool
 	registerWriteActive bool

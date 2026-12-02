@@ -149,6 +149,11 @@ provenance remains separate from capability identity. Live capabilities,
 attempts, claim lifetime, terminal sequences, and non-reconstructing
 tombstones are finite and configured before activation.
 
+`DialConnection(ctx, timeout)` dials the configured IP and port with the supplied
+positive timeout and attaches through the same endpoint ownership path. It
+closes the newly dialed socket if the endpoint cannot attach it. The caller
+context can end the dial sooner. This method makes one dial attempt per call.
+
 `OpenConnection` accepts a raw `*net.TCPConn` in production, verifies its
 remote address against the configured `tcp://<ip-literal>:<port>` identity,
 and claims both the physical remote and the concrete socket globally. A second

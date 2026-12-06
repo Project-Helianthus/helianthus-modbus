@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -506,6 +508,78 @@ func TestRTUProductionRejectsTimingAndRecoveryBoundMismatch(t *testing.T) {
 	}
 	if len(stream.writes) != 0 {
 		t.Fatal("invalid config wrote")
+	}
+}
+
+func TestRTUProductionConfigValidateMatchesOpen(t *testing.T) {
+	config := privateProductionConfig(t, RTUPrivateFunctionConfig{})
+	config.Serial.Path = filepath.Join(t.TempDir(), "absent-serial-endpoint")
+	config.ResponseTimeout = config.Timing.MaxResponseLatency()
+	config.Timing.maxQuiescence = config.ResponseTimeout + config.Timing.InterFrame()
+	cases := []struct {
+		name   string
+		edit   func(*RTUProductionConfig)
+		reject bool
+	}{
+		{"timing boundaries and private disabled", func(*RTUProductionConfig) {}, false},
+		{"maximum timeout and private enabled", func(c *RTUProductionConfig) {
+			c.ResponseTimeout = 30 * time.Second
+			c.PrivateFunction = RTUPrivateFunctionConfig{Admission: &privateProductionAdmission{}, MaxResponses: maxRTUProductionPrivateResponses}
+		}, false},
+		{"disabled", func(c *RTUProductionConfig) { c.Enabled = false }, true},
+		{"empty endpoint", func(c *RTUProductionConfig) { c.Endpoint = "" }, true},
+		{"missing read admission", func(c *RTUProductionConfig) { c.Admission = nil }, true},
+		{"empty serial path", func(c *RTUProductionConfig) { c.Serial.Path = "" }, true},
+		{"unsupported baud", func(c *RTUProductionConfig) {
+			c.Serial.Baud = 300
+			c.Timing.baud = c.Serial.Baud
+		}, true},
+		{"baud mismatch", func(c *RTUProductionConfig) { c.Serial.Baud = 19200 }, true},
+		{"unsupported data bits", func(c *RTUProductionConfig) {
+			c.Serial.DataBits = 7
+			c.Timing.bitsPerCharacter--
+		}, true},
+		{"unsupported parity", func(c *RTUProductionConfig) { c.Serial.Parity = "invalid" }, true},
+		{"character width mismatch", func(c *RTUProductionConfig) { c.Serial.Parity = RTUParityNone }, true},
+		{"unsupported stop bits", func(c *RTUProductionConfig) {
+			c.Serial.StopBits = 0
+			c.Timing.bitsPerCharacter--
+		}, true},
+		{"zero timeout", func(c *RTUProductionConfig) { c.ResponseTimeout = 0 }, true},
+		{"timeout above ceiling", func(c *RTUProductionConfig) { c.ResponseTimeout = 30*time.Second + 1 }, true},
+		{"timeout plus gap overflow", func(c *RTUProductionConfig) { c.Timing.interFrame = 1<<63 - 1 }, true},
+		{"zero latency", func(c *RTUProductionConfig) { c.Timing.maxResponseLatency = 0 }, true},
+		{"latency above timeout", func(c *RTUProductionConfig) { c.Timing.maxResponseLatency = c.ResponseTimeout + 1 }, true},
+		{"quiescence equals latency", func(c *RTUProductionConfig) { c.Timing.maxQuiescence = c.Timing.maxResponseLatency }, true},
+		{"quiescence above timeout plus gap", func(c *RTUProductionConfig) { c.Timing.maxQuiescence++ }, true},
+		{"quiescence above ceiling", func(c *RTUProductionConfig) {
+			c.Timing.maxQuiescence = 60*time.Second + 1
+			c.Timing.interFrame = c.Timing.maxQuiescence
+		}, true},
+		{"private responses without admission", func(c *RTUProductionConfig) { c.PrivateFunction.MaxResponses = 1 }, true},
+		{"private admission without responses", func(c *RTUProductionConfig) { c.PrivateFunction.Admission = &privateProductionAdmission{} }, true},
+		{"private responses above ceiling", func(c *RTUProductionConfig) {
+			c.PrivateFunction = RTUPrivateFunctionConfig{Admission: &privateProductionAdmission{}, MaxResponses: maxRTUProductionPrivateResponses + 1}
+		}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := config
+			tc.edit(&candidate)
+			validationErr := ValidateRTUProductionConfig(candidate)
+			endpoint, openErr := OpenRTUProductionEndpoint(candidate)
+			if endpoint != nil {
+				_ = endpoint.Close()
+				t.Fatal("opened an absent serial endpoint")
+			}
+			// A valid configuration reaches the platform's open path, where
+			// the absent test endpoint or lack of serial support rejects it.
+			var configErr *ProtocolError
+			openRejectedConfig := errors.As(openErr, &configErr)
+			if (validationErr != nil) != tc.reject || openRejectedConfig != tc.reject || openErr == nil || tc.reject && !reflect.DeepEqual(openErr, validationErr) {
+				t.Fatalf("validation = %v, open = %v, want config rejection = %t", validationErr, openErr, tc.reject)
+			}
+		})
 	}
 }
 

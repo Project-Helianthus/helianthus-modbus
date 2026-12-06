@@ -89,15 +89,12 @@ type RTUPrivateFunctionResponseClassifier interface {
 var errRTUPrivateFunctionClassifier = errors.New("rtu private-function classifier panicked")
 
 // RTUPrivateFunctionEvidence is an immutable-by-value terminal receipt for one
-// private-function exchange. ResponseADUs holds every received frame in
-// arrival order, including a skipped frame addressed to another unit, a final
-// exception, a malformed frame, a CRC-failed frame, or a partial frame; it is
-// nil when no response byte arrived. IntegrityValid reports that at least one
-// frame addressed to this unit was retained and every such frame passed RTU
-// integrity and function correlation (a correlated exception included). A
-// skipped frame addressed to another unit stays in ResponseADUs and does not
-// clear that bit. IntegrityValid is false for any malformed, CRC-failed,
-// function-mismatched, or partial frame, and when no correlated frame arrived.
+// private-function exchange. ResponseADUs holds received transmissions in
+// arrival order, including skipped bytes, exceptions, and partial or damaged
+// frames. It is nil when no response byte arrived. IntegrityValid reports that
+// at least one frame starting with the addressed unit was retained and every
+// such frame passed RTU integrity and function correlation, including any
+// correlated exception. Skipped transmissions do not affect that result.
 type RTUPrivateFunctionEvidence struct {
 	// Endpoint identifies the configured transport owner; it carries no vendor meaning.
 	Endpoint string
@@ -111,8 +108,8 @@ type RTUPrivateFunctionEvidence struct {
 	Function PrivateFunctionCode
 	// RequestADU retains the exact outgoing frame bytes.
 	RequestADU []byte
-	// ResponseADUs retains received frames in arrival order, including a partial or failing final
-	// frame.
+	// ResponseADUs retains received transmissions in arrival order, including skipped bytes
+	// and any partial or failing final frame.
 	ResponseADUs [][]byte
 	// SentAt is the stream-relative monotonic offset at send, expressed as a duration.
 	SentAt time.Duration
@@ -157,18 +154,20 @@ func productionPrivateFunctionCode(code PrivateFunctionCode) bool {
 // Without a classifier the first correlated normal frame is terminal. With a
 // classifier, each correlated normal frame is passed to it in order until it
 // returns RTUPrivateFunctionTerminal; reaching the configured MaxResponses
-// without a terminal frame is a fenced "response_bound" fault. Each frame must
-// complete within the response timeout measured from the send or, for the next
-// frame, after classification of the previous frame returns. ResponseTimeout
-// does not bound caller classification time; the response phase is bounded by
+// without a terminal frame is a fenced "response_bound" fault. Each correlated
+// frame must complete within the response timeout measured from the send or,
+// for the next frame, after classification of the previous frame returns.
+// Skipped transmissions share that wait. The response phase is bounded by
 // MaxResponses response timeouts plus caller classification time.
 //
-// A correlated exception is terminal evidence and does not fence. A complete
-// CRC-valid frame addressed to another unit is retained in arrival order and
-// skipped; the exchange keeps waiting and does not fence. Before the write,
-// the exchange reads a frame that is already complete and addressed to another
-// unit. That read does not wait for a frame when the bus is quiet, and it does
-// not consume a frame addressed to this unit. A write fault, timeout,
+// A correlated exception is terminal evidence and does not fence. Before the
+// write and while awaiting a response, a transmission starting with a byte
+// other than the addressed unit is skipped through the inter-frame gap and
+// retained in arrival order up to MaxRTUADUSize per transmission. An oversized
+// transmission faults the exchange. The pre-write listen uses the configured
+// response timeout and ends sooner after one quiet character time or upon
+// holding the addressed unit's first byte for the response read.
+// A write fault, timeout,
 // cancellation, read fault, malformed frame, CRC failure, function mismatch
 // for this unit, classifier fault, or response-count overrun fences the
 // generation; Recover must complete before a successor exchange. Responses are
@@ -219,9 +218,9 @@ func (e *RTUProductionEndpoint) ExchangePrivateFunction(
 	evidence := RTUPrivateFunctionEvidence{Endpoint: e.endpoint, Generation: e.generation, RequestID: e.nextID, UnitID: unit, Function: function, RequestADU: cloneBytes(frame), SentAt: e.stream.RTUOffset(), ClockEpoch: "system-monotonic-v1"}
 	e.mu.Unlock()
 
-	held, skippedWall, skipErr := e.skipBufferedForeignUnits(ctx, unit, request, &evidence)
+	held, skipErr := e.skipBufferedForeignUnits(ctx, unit, &evidence)
 	if skipErr != nil {
-		return nil, e.finishPrivate(evidence, skippedWall, false, "transport_fault", true), skipErr
+		return nil, e.finishPrivate(evidence, false, "transport_fault", true), skipErr
 	}
 	evidence.SentAt = e.stream.RTUOffset()
 	written, writeErr := e.stream.WriteRTU(ctx, frame)
@@ -229,43 +228,25 @@ func (e *RTUProductionEndpoint) ExchangePrivateFunction(
 		if writeErr == nil {
 			writeErr = io.ErrShortWrite
 		}
-		return nil, e.finishPrivate(evidence, skippedWall, false, "write_fault", true), writeErr
+		return nil, e.finishPrivate(evidence, false, "write_fault", true), writeErr
 	}
 
 	responses := make([]RTUPrivateFunctionResponseADU, 0, maxResponses)
-	receiptWall := skippedWall
-	correlated := 0
 	for {
-		frameCtx, cancelFrame := context.WithTimeout(ctx, e.timeout)
-		raw, complete, wall, readErr := e.readPrivateFrame(frameCtx, &held)
-		held = rtuHeldByte{}
-		cancelFrame()
-		if receiptWall.IsZero() {
-			receiptWall = wall
-		}
-		if len(raw) != 0 {
-			evidence.ResponseADUs = append(evidence.ResponseADUs, raw)
-		}
+		raw, readErr := e.waitPrivateResponse(ctx, unit, &held, &evidence)
 		if readErr != nil {
-			// Earlier correlated frames keep their integrity result when the
-			// failing read itself delivered no byte. Skipped frames addressed
-			// to another unit do not count as that correlated evidence.
-			integrity := len(raw) == 0 && correlated > 0
-			return nil, e.finishPrivate(evidence, receiptWall, integrity, "transport_fault", true), readErr
+			integrity := len(raw) == 0 && len(responses) > 0
+			return nil, e.finishPrivate(evidence, integrity, "transport_fault", true), readErr
 		}
-		response, decodeErr := DecodeRTUPrivateFunctionResponseADU(unit, request, complete)
-		if foreignPrivateUnit(decodeErr) {
-			continue
-		}
+		response, decodeErr := DecodeRTUPrivateFunctionResponseADU(unit, request, raw)
 		if decodeErr != nil {
 			var pe *ProtocolError
 			if errors.As(decodeErr, &pe) && pe.Kind == ErrorExceptionResponse {
-				return nil, e.finishPrivate(evidence, receiptWall, true, "exception", false), decodeErr
+				return nil, e.finishPrivate(evidence, true, "exception", false), decodeErr
 			}
-			return nil, e.finishPrivate(evidence, receiptWall, false, "transport_fault", true), decodeErr
+			return nil, e.finishPrivate(evidence, false, "transport_fault", true), decodeErr
 		}
 		responses = append(responses, response)
-		correlated++
 		disposition := RTUPrivateFunctionTerminal
 		if classifier != nil {
 			var classifyErr error
@@ -274,7 +255,7 @@ func (e *RTUProductionEndpoint) ExchangePrivateFunction(
 				classifyErr = protocolError(ErrorInvalidRequest, FunctionCode(function.Byte()), 0, "rtu_private_function_disposition", int(disposition))
 			}
 			if classifyErr != nil {
-				return nil, e.finishPrivate(evidence, receiptWall, true, "classifier_fault", true), classifyErr
+				return nil, e.finishPrivate(evidence, true, "classifier_fault", true), classifyErr
 			}
 		}
 		if disposition == RTUPrivateFunctionTerminal {
@@ -282,12 +263,12 @@ func (e *RTUProductionEndpoint) ExchangePrivateFunction(
 			// caller classification) never publishes success: the frames stay
 			// evidence and the generation is fenced.
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, e.finishPrivate(evidence, receiptWall, true, "transport_fault", true), ctxErr
+				return nil, e.finishPrivate(evidence, true, "transport_fault", true), ctxErr
 			}
-			return responses, e.finishPrivate(evidence, receiptWall, true, "success", false), nil
+			return responses, e.finishPrivate(evidence, true, "success", false), nil
 		}
 		if len(responses) >= maxResponses {
-			return nil, e.finishPrivate(evidence, receiptWall, true, "response_bound", true), protocolError(ErrorMalformedResponse, FunctionCode(function.Byte()), 0, "rtu_private_function_response_count", len(responses))
+			return nil, e.finishPrivate(evidence, true, "response_bound", true), protocolError(ErrorMalformedResponse, FunctionCode(function.Byte()), 0, "rtu_private_function_response_count", len(responses))
 		}
 	}
 }
@@ -307,125 +288,148 @@ func classifyRTUPrivateFunctionResponse(
 	return classifier.ClassifyRTUPrivateFunctionResponse(response)
 }
 
-// rtuHeldByte is one address byte already taken from the stream. The rest of
-// that frame stays on the stream until the response read.
+// rtuHeldByte is the first byte of a transmission already read from the stream.
 type rtuHeldByte struct {
 	ready  bool
 	value  byte
 	offset time.Duration
 }
 
-// foreignPrivateUnit reports the decoder's existing unit mismatch for one
-// complete CRC-valid frame. A truncated frame does not use this detail.
-func foreignPrivateUnit(err error) bool {
-	var pe *ProtocolError
-	return errors.As(err, &pe) && pe.Kind == ErrorMalformedResponse && pe.Field == "unit_id"
-}
-
-// skipBufferedForeignUnits reads frames that are already complete and addressed
-// to another unit. The idle probe is one configured character, so a quiet bus
-// transmits without waiting out the response timeout. A frame addressed to this
-// unit contributes only its address byte, which the caller hands to the
-// response read; the remaining bytes stay on the stream.
-func (e *RTUProductionEndpoint) skipBufferedForeignUnits(ctx context.Context, unit byte, request PrivateFunctionRequest, evidence *RTUPrivateFunctionEvidence) (rtuHeldByte, time.Time, error) {
-	var wall time.Time
+func (e *RTUProductionEndpoint) waitPrivateResponse(ctx context.Context, unit byte, held *rtuHeldByte, evidence *RTUPrivateFunctionEvidence) ([]byte, error) {
+	wait, cancel := context.WithTimeout(ctx, e.timeout)
+	defer cancel()
 	for {
-		probe, cancel := context.WithTimeout(ctx, e.timing.CharacterTime())
-		value, offset, readErr := e.stream.ReadRTUByte(probe)
-		cancel()
-		if readErr != nil {
-			if errors.Is(readErr, context.DeadlineExceeded) && ctx.Err() == nil {
-				return rtuHeldByte{}, wall, nil
-			}
-			return rtuHeldByte{}, wall, readErr
-		}
-		if value == unit {
-			return rtuHeldByte{ready: true, value: value, offset: offset}, wall, nil
-		}
-		held := rtuHeldByte{ready: true, value: value, offset: offset}
-		raw, complete, frameWall, err := e.readPrivateFrame(ctx, &held)
-		if wall.IsZero() {
-			wall = frameWall
-		}
-		if len(raw) != 0 {
-			evidence.ResponseADUs = append(evidence.ResponseADUs, raw)
+		raw, wall, err := e.readPrivateFrame(wait, unit, held)
+		evidence.retainTransmission(raw, wall)
+		if len(raw) == 0 || raw[0] == unit {
+			return raw, err
 		}
 		if err != nil {
-			return rtuHeldByte{}, wall, err
-		}
-		if _, decodeErr := DecodeRTUPrivateFunctionResponseADU(unit, request, complete); !foreignPrivateUnit(decodeErr) {
-			if decodeErr == nil {
-				decodeErr = protocolError(ErrorMalformedResponse, FunctionCode(request.FunctionCode().Byte()), 0, "unit_id", 0)
-			}
-			return rtuHeldByte{}, wall, decodeErr
+			return nil, err
 		}
 	}
 }
 
-// readPrivateFrame reads one RTU frame. The first byte and the t3.5 frame end
-// must both occur before ctx ends; bytes are separated by at most t1.5. It
-// returns every received byte as raw evidence and, on success, the complete
-// integrity-checked frame. held supplies an address byte already read by the
-// pre-write listen; nil or an empty hold reads the first byte from the stream.
-func (e *RTUProductionEndpoint) readPrivateFrame(ctx context.Context, held *rtuHeldByte) ([]byte, []byte, time.Time, error) {
-	decoder, err := NewRTUFrameDecoder(e.timing)
-	if err != nil {
-		return nil, nil, time.Time{}, err
+// skipBufferedForeignUnits listens through foreign transmissions. One quiet
+// character time or the addressed unit's first byte ends the listen.
+func (e *RTUProductionEndpoint) skipBufferedForeignUnits(ctx context.Context, unit byte, evidence *RTUPrivateFunctionEvidence) (rtuHeldByte, error) {
+	listen, cancel := context.WithTimeout(ctx, e.timeout)
+	defer cancel()
+	var held rtuHeldByte
+	for {
+		if !held.ready {
+			probe, cancelProbe := context.WithTimeout(listen, e.timing.CharacterTime())
+			value, offset, err := e.stream.ReadRTUByte(probe)
+			cancelProbe()
+			if errors.Is(err, context.DeadlineExceeded) {
+				return rtuHeldByte{}, listen.Err()
+			}
+			if err != nil {
+				return rtuHeldByte{}, err
+			}
+			held = rtuHeldByte{ready: true, value: value, offset: offset}
+		}
+		if held.value == unit {
+			return held, nil
+		}
+		raw, wall, err := e.readPrivateFrame(listen, unit, &held)
+		evidence.retainTransmission(raw, wall)
+		if err == nil {
+			err = listen.Err()
+		}
+		if err != nil {
+			return rtuHeldByte{}, err
+		}
 	}
-	haveBytes := false
-	raw := []byte(nil)
-	receiptWall := time.Time{}
+}
+
+// readPrivateFrame reads one transmission through the inter-frame gap. Only
+// transmissions starting with the addressed unit go through the RTU decoder.
+func (e *RTUProductionEndpoint) readPrivateFrame(ctx context.Context, unit byte, held *rtuHeldByte) ([]byte, time.Time, error) {
+	var raw []byte
+	var decoder *RTUFrameDecoder
+	var receiptWall time.Time
+	var lastOffset time.Duration
 	for {
 		var v byte
 		var offset time.Duration
 		var readErr error
-		if held != nil && held.ready {
-			v, offset, readErr = held.value, held.offset, nil
+		if held.ready {
+			v, offset = held.value, held.offset
 			held.ready = false
 		} else {
+			if len(raw) != 0 && decoder == nil {
+				if err := ctx.Err(); err != nil {
+					return raw, receiptWall, err
+				}
+			}
 			readCtx := ctx
 			cancelRead := func() {}
-			if haveBytes {
+			if len(raw) != 0 {
 				readCtx, cancelRead = context.WithTimeout(ctx, e.timing.InterFrame())
 			}
 			v, offset, readErr = e.stream.ReadRTUByte(readCtx)
 			cancelRead()
 		}
 		if readErr == nil {
+			if len(raw) != 0 && decoder == nil {
+				if offset-lastOffset >= e.timing.InterFrame() {
+					*held = rtuHeldByte{ready: true, value: v, offset: offset}
+					return raw, receiptWall, nil
+				}
+				if len(raw) == MaxRTUADUSize {
+					return raw, receiptWall, protocolError(ErrorInvalidRange, 0, 0, "rtu_buffer", -1)
+				}
+			}
 			raw = append(raw, v)
-			if receiptWall.IsZero() {
+			lastOffset = offset
+			if len(raw) == 1 {
 				receiptWall = time.Now()
+				if v == unit {
+					var err error
+					decoder, err = NewRTUFrameDecoder(e.timing)
+					if err != nil {
+						return raw, receiptWall, err
+					}
+				}
 			}
-			if err := decoder.FeedByte(offset, v); err != nil {
-				return raw, nil, receiptWall, err
+			if decoder != nil {
+				if err := decoder.FeedByte(offset, v); err != nil {
+					return raw, receiptWall, err
+				}
 			}
-			haveBytes = true
 			continue
 		}
 		if !errors.Is(readErr, context.DeadlineExceeded) {
-			return raw, nil, receiptWall, readErr
+			return raw, receiptWall, readErr
 		}
 		if ctx.Err() != nil {
-			return raw, nil, receiptWall, ctx.Err()
+			return raw, receiptWall, ctx.Err()
 		}
-		if !haveBytes {
+		if len(raw) == 0 {
 			continue
 		}
-		adu, endErr := decoder.EndFrame(offset)
-		if endErr != nil {
-			return raw, nil, receiptWall, endErr
+		if decoder != nil {
+			_, readErr = decoder.EndFrame(offset)
+			return raw, receiptWall, readErr
 		}
-		complete := adu.Bytes()
-		return complete, complete, receiptWall, nil
+		return raw, receiptWall, nil
 	}
 }
 
-func (e *RTUProductionEndpoint) finishPrivate(ev RTUPrivateFunctionEvidence, receiptWall time.Time, integrity bool, outcome string, fence bool) RTUPrivateFunctionEvidence {
+func (e *RTUPrivateFunctionEvidence) retainTransmission(raw []byte, wall time.Time) {
+	if len(raw) == 0 {
+		return
+	}
+	if e.ReceiptWall.IsZero() {
+		e.ReceiptWall = wall
+	}
+	e.ResponseADUs = append(e.ResponseADUs, raw)
+}
+
+func (e *RTUProductionEndpoint) finishPrivate(ev RTUPrivateFunctionEvidence, integrity bool, outcome string, fence bool) RTUPrivateFunctionEvidence {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if len(ev.ResponseADUs) != 0 {
-		ev.ReceiptWall = receiptWall
-	}
 	ev.IntegrityValid = integrity
 	ev.TerminalOutcome = outcome
 	ev.ReceivedAt = e.stream.RTUOffset()

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -353,16 +354,13 @@ func TestRTUProductionPrivateFunctionMalformedAndCRCFramesRemainTerminalEvidence
 	request := privateProductionRequest(t, privateProductionCode, privateProductionPayload)
 	badCRC := privateProductionFrame(t, 1, privateProductionCode, []byte{0x01})
 	badCRC[len(badCRC)-1] ^= 0xff
-	foreignCRC := privateProductionFrame(t, 2, privateProductionCode, []byte{0x01})
-	foreignCRC[len(foreignCRC)-1] ^= 0xff
 	cases := map[string][]byte{
-		"crc":                badCRC,
-		"foreign crc":        foreignCRC,
-		"function mismatch":  privateProductionFrame(t, 1, 0x65, []byte{0x01}),
-		"exception length":   privateProductionFrame(t, 1, privateProductionCode|0x80, []byte{0x04, 0x00}),
-		"foreign exception":  privateProductionFrame(t, 1, 0x65|0x80, []byte{0x04}),
-		"truncated frame":    {1, privateProductionCode},
-		"standard read code": productionReadResponse(t, 1, rtuReadRequest(t, FunctionReadHoldingRegisters), []uint16{1, 2, 3}),
+		"crc":                      badCRC,
+		"function mismatch":        privateProductionFrame(t, 1, 0x65, []byte{0x01}),
+		"exception length":         privateProductionFrame(t, 1, privateProductionCode|0x80, []byte{0x04, 0x00}),
+		"wrong-function exception": privateProductionFrame(t, 1, 0x65|0x80, []byte{0x04}),
+		"truncated frame":          {1, privateProductionCode},
+		"standard read code":       productionReadResponse(t, 1, rtuReadRequest(t, FunctionReadHoldingRegisters), []uint16{1, 2, 3}),
 	}
 	for name, frame := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -378,6 +376,14 @@ func TestRTUProductionPrivateFunctionMalformedAndCRCFramesRemainTerminalEvidence
 				t.Fatalf("retained frame = %x, want %x", evidence.ResponseADUs, frame)
 			}
 			assertPrivateFenced(t, e, stream, request)
+			if err := e.Recover(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			stream.queue(privateProductionFrame(t, 1, privateProductionCode, []byte{0x06}))
+			_, next, err := e.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), nil)
+			if err != nil || !next.Current || next.Generation != evidence.Generation+1 || stream.writeCount() != 2 {
+				t.Fatalf("recovered exchange = %v %#v, writes = %d", err, next, stream.writeCount())
+			}
 		})
 	}
 }
@@ -697,5 +703,139 @@ func TestRTUProductionPrivateFunctionKeepsWaitingPastForeignUnit(t *testing.T) {
 	stream.queue(terminal)
 	if _, _, nextErr := endpoint.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), nil); nextErr != nil {
 		t.Fatalf("successor fenced: %v", nextErr)
+	}
+}
+
+func TestRTUProductionPrivateFunctionDropsDamagedForeignFrames(t *testing.T) {
+	const unit = 16
+	request := privateProductionRequest(t, privateProductionCode, privateProductionPayload)
+	echo := privateProductionFrame(t, unit, privateProductionCode, privateProductionPayload)
+	terminal := privateProductionFrame(t, unit, privateProductionCode, []byte{0x06})
+	for _, shape := range []string{"whole", "cut short", "wrong CRC", "two joined", "start-up probe"} {
+		t.Run(shape, func(t *testing.T) {
+			foreign := func(offset byte) []byte {
+				frame := privateProductionFrame(t, 1, byte(FunctionReadHoldingRegisters), []byte{0, offset, 0, 1})
+				switch shape {
+				case "cut short":
+					return frame[:3]
+				case "wrong CRC":
+					frame[len(frame)-1] ^= 0xff
+				case "two joined":
+					return append(frame, terminal...)
+				case "start-up probe":
+					return []byte{0x54, 0x45, 0x53, 0x4c, 0x41, 0x00}
+				}
+				return frame
+			}
+			for _, placement := range []string{"before write", "inside wait", "after terminal"} {
+				if shape == "start-up probe" && placement != "inside wait" {
+					continue
+				}
+				t.Run(placement, func(t *testing.T) {
+					frame := foreign(0x15)
+					before, during := foreign(0x11), foreign(0x22)
+					stream := &privateProductionStream{}
+					endpoint := privateProductionEndpoint(t, stream, &privateProductionAdmission{admit: true}, 2)
+					check := func(wantWrites int, wantFrames ...[]byte) {
+						t.Helper()
+						responses, evidence, err := endpoint.ExchangePrivateFunction(context.Background(), unit, request, DefaultPrivateFunctionResponsePolicy(), echoThenTerminal(request))
+						if err != nil || evidence.TerminalOutcome != "success" || !evidence.Current || !evidence.IntegrityValid || evidence.Generation != 1 || endpoint.generation != 1 || endpoint.fenced || stream.writeCount() != wantWrites {
+							t.Fatalf("exchange = %v, outcome = %s, generation = %d, fenced = %t, writes = %d", err, evidence.TerminalOutcome, endpoint.generation, endpoint.fenced, stream.writeCount())
+						}
+						if len(responses) != 2 || !bytes.Equal(responses[0].Bytes(), echo) || !bytes.Equal(responses[1].Bytes(), terminal) {
+							t.Fatalf("correlated responses = %#v", responses)
+						}
+						if !reflect.DeepEqual(evidence.ResponseADUs, wantFrames) {
+							t.Fatalf("evidence = %x, want %x", evidence.ResponseADUs, wantFrames)
+						}
+					}
+					switch placement {
+					case "before write":
+						stream.queue(before, echo, during, terminal)
+						check(1, before, echo, during, terminal)
+						if got := stream.queuedAtWrite[0]; !bytes.Equal(got, echo[1:]) {
+							t.Fatalf("write started with %x queued, want %x", got, echo[1:])
+						}
+					case "inside wait":
+						stream.queue(echo, frame, terminal)
+						check(1, echo, frame, terminal)
+					case "after terminal":
+						stream.queue(echo, terminal, frame, echo, terminal)
+						check(1, echo, terminal)
+						check(2, frame, echo, terminal)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestPrivateForeignTransmissionSizeBound(t *testing.T) {
+	request := privateProductionRequest(t, privateProductionCode, privateProductionPayload)
+	reply := privateProductionFrame(t, 1, privateProductionCode, []byte{0x06})
+	foreign := bytes.Repeat([]byte{2}, MaxRTUADUSize+1)
+	for _, tt := range []struct {
+		name       string
+		beforeSend bool
+		oversized  bool
+		wantWrites int
+	}{
+		{"at limit", true, false, 1},
+		{"oversized before write", true, true, 0},
+		{"oversized inside wait", false, true, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stream := &privateProductionStream{}
+			switch {
+			case !tt.beforeSend:
+				stream.queue(nil, foreign, reply)
+			case tt.oversized:
+				stream.queue(foreign, reply)
+			default:
+				stream.queue(foreign[:MaxRTUADUSize], reply)
+			}
+			endpoint := privateProductionEndpoint(t, stream, &privateProductionAdmission{admit: true}, 1)
+
+			_, evidence, err := endpoint.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), nil)
+			if got := stream.writeCount(); got != tt.wantWrites {
+				t.Errorf("writes = %d, want %d", got, tt.wantWrites)
+			}
+			wantFrames := [][]byte{foreign[:MaxRTUADUSize]}
+			if tt.oversized {
+				var protocolErr *ProtocolError
+				if !errors.As(err, &protocolErr) || protocolErr.Kind != ErrorInvalidRange || protocolErr.Field != "rtu_buffer" || evidence.TerminalOutcome != "transport_fault" || !endpoint.fenced {
+					t.Errorf("oversized transmission: error = %v, outcome = %s, fenced = %t", err, evidence.TerminalOutcome, endpoint.fenced)
+				}
+			} else {
+				wantFrames = append(wantFrames, reply)
+				if err != nil || evidence.TerminalOutcome != "success" || endpoint.fenced {
+					t.Errorf("transmission at limit: error = %v, outcome = %s, fenced = %t", err, evidence.TerminalOutcome, endpoint.fenced)
+				}
+			}
+			if !reflect.DeepEqual(evidence.ResponseADUs, wantFrames) {
+				t.Errorf("retained transmissions = %x, want %x", evidence.ResponseADUs, wantFrames)
+			}
+		})
+	}
+}
+
+func TestPrivateForeignListenUsesResponseTimeout(t *testing.T) {
+	request := privateProductionRequest(t, privateProductionCode, privateProductionPayload)
+	config := privateProductionConfig(t, RTUPrivateFunctionConfig{Admission: &privateProductionAdmission{admit: true}, MaxResponses: 1})
+	config.Timing.interFrame = 2 * config.ResponseTimeout
+	stream := &privateProductionStream{}
+	foreign := []byte{2, 3}
+	stream.queue(foreign)
+	endpoint, err := newRTUProductionEndpoint(config, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, evidence, err := endpoint.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), nil)
+	if !errors.Is(err, context.DeadlineExceeded) || evidence.TerminalOutcome != "transport_fault" || !endpoint.fenced || stream.writeCount() != 0 {
+		t.Fatalf("exchange = %v, outcome = %s, fenced = %t, writes = %d", err, evidence.TerminalOutcome, endpoint.fenced, stream.writeCount())
+	}
+	if !reflect.DeepEqual(evidence.ResponseADUs, [][]byte{foreign}) {
+		t.Fatalf("retained transmissions = %x, want %x", evidence.ResponseADUs, foreign)
 	}
 }

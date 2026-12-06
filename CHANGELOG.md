@@ -18,10 +18,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   configuration transmits nothing. The only bytes written are exact copies of
   the greeting, and only after admission. Evidence offsets and durations are
   host-side, not wire timing.
-- A private-function exchange skips a complete CRC-valid frame addressed to
-  another unit, including one already buffered before the request is written,
-  and keeps waiting. Malformed frames, CRC failures, and a function mismatch
-  for this unit still fence the generation.
+- Private-function exchanges skip transmissions that start with a byte other
+  than the addressed unit, before the write and within the response wait.
+  Skipped bytes are retained in arrival order, including damaged or joined
+  traffic. Integrity or correlation faults for the addressed unit still fence
+  the generation.
+- `ValidateRTUProductionConfig` checks the same configuration requirements as
+  `OpenRTUProductionEndpoint` without opening a device.
 - Document exported API contracts and the acceptance-evidence and read-only-surface
   commands, including transport ownership, bounded execution, error handling,
   and evidence preservation. This is a class M change: affected release artifacts

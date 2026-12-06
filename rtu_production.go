@@ -126,7 +126,7 @@ type RTUProductionEndpoint struct {
 // OpenRTUProductionEndpoint opens the explicit Linux serial configuration only
 // after opt-in. It performs no discovery, profile admission, or request send.
 func OpenRTUProductionEndpoint(config RTUProductionConfig) (*RTUProductionEndpoint, error) {
-	if err := validateRTUProductionConfig(config); err != nil {
+	if err := ValidateRTUProductionConfig(config); err != nil {
 		return nil, err
 	}
 	stream, err := OpenRTUSerial(config.Serial)
@@ -142,13 +142,15 @@ func OpenRTUProductionEndpoint(config RTUProductionConfig) (*RTUProductionEndpoi
 }
 
 func newRTUProductionEndpoint(config RTUProductionConfig, stream RTUByteStream) (*RTUProductionEndpoint, error) {
-	if err := validateRTUProductionConfig(config); err != nil || stream == nil {
+	if err := ValidateRTUProductionConfig(config); err != nil || stream == nil {
 		return nil, protocolError(ErrorInvalidRequest, 0, 0, "rtu_production_config", -1)
 	}
 	return &RTUProductionEndpoint{endpoint: config.Endpoint, stream: stream, timing: config.Timing, timeout: config.ResponseTimeout, generation: 1, admission: config.Admission, private: config.PrivateFunction}, nil
 }
 
-func validateRTUProductionConfig(config RTUProductionConfig) error {
+// ValidateRTUProductionConfig applies the configuration checks used before
+// OpenRTUProductionEndpoint opens a serial device. It performs no I/O.
+func ValidateRTUProductionConfig(config RTUProductionConfig) error {
 	bits := uint8(1 + config.Serial.DataBits + config.Serial.StopBits)
 	if config.Serial.Parity != RTUParityNone {
 		bits++

@@ -163,9 +163,10 @@ func productionPrivateFunctionCode(code PrivateFunctionCode) bool {
 // A correlated exception is terminal evidence and does not fence. Before the
 // write and while awaiting a response, a transmission starting with a byte
 // other than the addressed unit is skipped through the inter-frame gap and
-// retained in arrival order. Before the write, a quiet bus ends the listen
-// after one character time. The pre-write listen holds the first byte of a
-// transmission starting with the addressed unit for the response read.
+// retained in arrival order up to MaxRTUADUSize per transmission. An oversized
+// transmission faults the exchange. The pre-write listen uses the configured
+// response timeout and ends sooner after one quiet character time or upon
+// holding the addressed unit's first byte for the response read.
 // A write fault, timeout,
 // cancellation, read fault, malformed frame, CRC failure, function mismatch
 // for this unit, classifier fault, or response-count overrun fences the
@@ -312,14 +313,16 @@ func (e *RTUProductionEndpoint) waitPrivateResponse(ctx context.Context, unit by
 // skipBufferedForeignUnits listens through foreign transmissions. One quiet
 // character time or the addressed unit's first byte ends the listen.
 func (e *RTUProductionEndpoint) skipBufferedForeignUnits(ctx context.Context, unit byte, evidence *RTUPrivateFunctionEvidence) (rtuHeldByte, error) {
+	listen, cancel := context.WithTimeout(ctx, e.timeout)
+	defer cancel()
 	var held rtuHeldByte
 	for {
 		if !held.ready {
-			probe, cancel := context.WithTimeout(ctx, e.timing.CharacterTime())
+			probe, cancelProbe := context.WithTimeout(listen, e.timing.CharacterTime())
 			value, offset, err := e.stream.ReadRTUByte(probe)
-			cancel()
-			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-				return rtuHeldByte{}, nil
+			cancelProbe()
+			if errors.Is(err, context.DeadlineExceeded) {
+				return rtuHeldByte{}, listen.Err()
 			}
 			if err != nil {
 				return rtuHeldByte{}, err
@@ -329,8 +332,11 @@ func (e *RTUProductionEndpoint) skipBufferedForeignUnits(ctx context.Context, un
 		if held.value == unit {
 			return held, nil
 		}
-		raw, wall, err := e.readPrivateFrame(ctx, unit, &held)
+		raw, wall, err := e.readPrivateFrame(listen, unit, &held)
 		evidence.retainTransmission(raw, wall)
+		if err == nil {
+			err = listen.Err()
+		}
 		if err != nil {
 			return rtuHeldByte{}, err
 		}
@@ -352,6 +358,11 @@ func (e *RTUProductionEndpoint) readPrivateFrame(ctx context.Context, unit byte,
 			v, offset = held.value, held.offset
 			held.ready = false
 		} else {
+			if len(raw) != 0 && decoder == nil {
+				if err := ctx.Err(); err != nil {
+					return raw, receiptWall, err
+				}
+			}
 			readCtx := ctx
 			cancelRead := func() {}
 			if len(raw) != 0 {
@@ -361,9 +372,14 @@ func (e *RTUProductionEndpoint) readPrivateFrame(ctx context.Context, unit byte,
 			cancelRead()
 		}
 		if readErr == nil {
-			if len(raw) != 0 && decoder == nil && offset-lastOffset >= e.timing.InterFrame() {
-				*held = rtuHeldByte{ready: true, value: v, offset: offset}
-				return raw, receiptWall, nil
+			if len(raw) != 0 && decoder == nil {
+				if offset-lastOffset >= e.timing.InterFrame() {
+					*held = rtuHeldByte{ready: true, value: v, offset: offset}
+					return raw, receiptWall, nil
+				}
+				if len(raw) == MaxRTUADUSize {
+					return raw, receiptWall, protocolError(ErrorInvalidRange, 0, 0, "rtu_buffer", -1)
+				}
 			}
 			raw = append(raw, v)
 			lastOffset = offset

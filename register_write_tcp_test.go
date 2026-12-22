@@ -2,6 +2,7 @@ package modbus
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -251,6 +252,81 @@ func TestRegisterWriteTCPArgumentErrorsSendNothing(t *testing.T) {
 	}
 	if counter.writes != 0 {
 		t.Fatalf("writes=%d", counter.writes)
+	}
+}
+
+func TestRegisterWriteTCPEventSinkReentryRefusedBeforeOwnership(t *testing.T) {
+	type write func(context.Context, *TCPEndpoint, TCPConnectionHandle, RegisterWriteAdmission) error
+	writes := map[string]write{
+		"single coil": func(ctx context.Context, endpoint *TCPEndpoint, handle TCPConnectionHandle, admit RegisterWriteAdmission) error {
+			_, err := endpoint.WriteSingleCoil(ctx, handle, 17, 1, 0xff00, admit)
+			return err
+		},
+		"single register": func(ctx context.Context, endpoint *TCPEndpoint, handle TCPConnectionHandle, admit RegisterWriteAdmission) error {
+			_, err := endpoint.WriteSingleRegister(ctx, handle, 17, 1, 3, admit)
+			return err
+		},
+		"multiple coils": func(ctx context.Context, endpoint *TCPEndpoint, handle TCPConnectionHandle, admit RegisterWriteAdmission) error {
+			_, err := endpoint.WriteMultipleCoils(ctx, handle, 17, 1, []bool{true}, admit)
+			return err
+		},
+		"multiple registers": func(ctx context.Context, endpoint *TCPEndpoint, handle TCPConnectionHandle, admit RegisterWriteAdmission) error {
+			_, err := endpoint.WriteMultipleRegisters(ctx, handle, 17, 1, []uint16{3}, admit)
+			return err
+		},
+	}
+	for name, nested := range writes {
+		t.Run(name, func(t *testing.T) {
+			registerWriteTCPReentry(t, nested)
+		})
+	}
+}
+
+// registerWriteTCPReentry calls nested from the event sink while an outer write
+// owns the endpoint. The nested context is bounded so that a wait for ownership
+// fails the test instead of hanging it.
+func registerWriteTCPReentry(t *testing.T, nested func(context.Context, *TCPEndpoint, TCPConnectionHandle, RegisterWriteAdmission) error) {
+	t.Helper()
+	var endpoint *TCPEndpoint
+	var handle TCPConnectionHandle
+	var once sync.Once
+	var nestedErr error
+	nestedAdmissions := 0
+	sink := &recordingTCPEventSink{hook: func(event TCPTransportEvent) {
+		if event.Kind != TCPEventWriteInvocation {
+			return
+		}
+		once.Do(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			nestedErr = nested(ctx, endpoint, handle, func(RegisterWriteAdmissionRequest) bool {
+				nestedAdmissions++
+				return true
+			})
+		})
+	}}
+	endpoint = registerWriteNewTCP(t, sink)
+	client, server := net.Pipe()
+	t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
+	conn := &registerWriteCountConn{Conn: client}
+	handle = registerWriteOpen(t, endpoint, conn)
+	generation := handle.Generation()
+	go func() {
+		buf := make([]byte, 12)
+		if _, err := io.ReadFull(server, buf); err != nil {
+			return
+		}
+		_, _ = server.Write(buf)
+	}()
+	ctx, cancel := registerWriteContext()
+	defer cancel()
+	_, err := endpoint.WriteSingleRegister(ctx, handle, 17, 1, 3, func(RegisterWriteAdmissionRequest) bool { return true })
+	var protocolErr *ProtocolError
+	if !errors.As(nestedErr, &protocolErr) || protocolErr.Kind != ErrorInvalidRequest || protocolErr.Field != "event_sink_reentry" {
+		t.Fatalf("nested err=%v", nestedErr)
+	}
+	if err != nil || nestedAdmissions != 0 || conn.count() != 1 || handle.Generation() != generation || endpoint.writeRecovery {
+		t.Fatalf("outer err=%v nested admissions=%d writes=%d recovery=%v", err, nestedAdmissions, conn.count(), endpoint.writeRecovery)
 	}
 }
 

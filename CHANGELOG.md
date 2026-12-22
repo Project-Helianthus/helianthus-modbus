@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A TCP register write started while an event-sink callback is running fails at
+  once with `event_sink_reentry`, before it waits for write ownership. A sink
+  that calls back into the writer no longer waits for its own caller. As for the
+  other endpoint operations, this also applies to a write from another goroutine
+  during a callback.
+
 ### Changed
 
 - After an indeterminate standalone TCP register write, callers can use a zero

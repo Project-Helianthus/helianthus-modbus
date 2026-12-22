@@ -128,6 +128,11 @@ func (endpoint *TCPEndpoint) exchangeRegisterWrite(
 	if err := ctx.Err(); err != nil {
 		return nil, errRegisterWriteUnsent
 	}
+	// A sink's own caller holds the ownership or the read that this write would
+	// wait for, so the wait could never end.
+	if endpoint.eventSinkCallbackActive() {
+		return nil, eventSinkReentryError()
+	}
 	if err := endpoint.beginRegisterWrite(ctx); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, errRegisterWriteUnsent

@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A private-function reply that arrives whole is accepted when the host reads
+  its bytes with a pause. While the CRC is not yet valid, a frame of the
+  addressed unit has the host allowance that FC03/FC04 reads have,
+  `max(t1.5, 20 ms)` unless `InterCharacterSafety` is set; a valid CRC followed
+  by the inter-frame silence ends it. A damaged or cut-short reply ends after
+  that allowance. Transmissions of other units are separated as before. A byte
+  already read after the terminal reply stays in the evidence.
 - A TCP register write started while an event-sink callback is running fails at
   once with `event_sink_reentry`, before it waits for write ownership. A sink
   that calls back into the writer no longer waits for its own caller. As for the

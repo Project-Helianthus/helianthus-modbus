@@ -55,7 +55,15 @@ Every frame is checked for RTU integrity, unit, and function correlation
 before an optional caller-supplied
 `RTUPrivateFunctionResponseClassifier` marks it `Continue` or `Terminal`;
 without a classifier the first correlated frame is terminal. A correlated
-exception is terminal evidence without fencing. A complete CRC-valid frame
+exception is terminal evidence without fencing. The receipt times are the
+times at which the host read each byte, so a frame of the addressed unit may
+pause between bytes for the host allowance that FC03/FC04 reads have,
+`max(t1.5, 20 ms)` unless `InterCharacterSafety` is set, while its CRC is not
+yet valid. A private function has no length the library knows: a valid CRC
+followed by the inter-frame silence ends the frame, so a pause of that length
+directly after bytes that happen to carry a valid CRC ends it there. A damaged
+or cut-short frame ends after that allowance, or after the inter-frame silence
+when it is longer. A complete CRC-valid frame
 addressed to another unit is retained in arrival order and skipped; the
 exchange keeps waiting and does not fence. Before the write, the exchange
 reads a frame that is already complete and addressed to another unit. That

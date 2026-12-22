@@ -10,8 +10,11 @@ const (
 	rtuFixedInterFrame     = 1750 * time.Microsecond
 	rtuFixedTimerBaudFloor = 19200
 	// Host receipt timestamps include USB transfer batching and scheduling.
-	// Only length-delimited production FC03/FC04 reads use this allowance;
-	// it makes no claim about physical wire timing or qualification.
+	// The production endpoint uses this allowance for the replies it reads:
+	// length-delimited ones (FC03/FC04 reads and register writes) and
+	// private-function replies of the addressed unit, which end at a valid CRC
+	// followed by the inter-frame silence. It makes no claim about physical
+	// wire timing or qualification.
 	rtuHostInterCharacter = 20 * time.Millisecond
 )
 
@@ -37,11 +40,13 @@ type RTUTimingConfig struct {
 	Parity RTUParity
 	// StopBits is the stop-bit count; validation accepts one or two.
 	StopBits uint8
-	// InterCharacterSafety also overrides the production typed-read host gap
-	// allowance (default max(t1.5, 20ms)). To select a larger value, increase
+	// InterCharacterSafety also overrides the production reply host gap
+	// allowance (default max(t1.5, 20ms)) for typed reads, register writes and
+	// private-function replies of the addressed unit. To select a larger value, increase
 	// InterFrameSafety too: the existing t1.5 < t3.5 validation still applies.
 	// Generic frame decoders and opaque sessions use t1.5 plus its configured
-	// safety increase, without the host allowance.
+	// safety increase, without the host allowance, as do transmissions of
+	// another unit that the private-function exchange skips.
 	InterCharacterSafety time.Duration
 	// InterFrameSafety overrides the inter-frame interval when nonzero; it cannot shorten the base
 	// interval.

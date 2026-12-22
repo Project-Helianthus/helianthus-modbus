@@ -160,6 +160,11 @@ func productionPrivateFunctionCode(code PrivateFunctionCode) bool {
 // Skipped transmissions share that wait. The response phase is bounded by
 // MaxResponses response timeouts plus caller classification time.
 //
+// A transmission of the addressed unit may pause between bytes for the host
+// allowance that FC03/FC04 reads have, max(t1.5, 20ms) unless
+// InterCharacterSafety is set, while its CRC is not yet valid; once it is, the
+// inter-frame silence ends the frame.
+//
 // A correlated exception is terminal evidence and does not fence. Before the
 // write and while awaiting a response, a transmission starting with a byte
 // other than the addressed unit is skipped through the inter-frame gap and
@@ -293,14 +298,26 @@ type rtuHeldByte struct {
 	ready  bool
 	value  byte
 	offset time.Duration
+	// retained marks a byte that is already the last evidence entry.
+	retained bool
 }
 
 func (e *RTUProductionEndpoint) waitPrivateResponse(ctx context.Context, unit byte, held *rtuHeldByte, evidence *RTUPrivateFunctionEvidence) ([]byte, error) {
 	wait, cancel := context.WithTimeout(ctx, e.timeout)
 	defer cancel()
 	for {
+		if held.retained {
+			// The transmission read next starts with this byte.
+			evidence.ResponseADUs = evidence.ResponseADUs[:len(evidence.ResponseADUs)-1]
+			held.retained = false
+		}
 		raw, wall, err := e.readPrivateFrame(wait, unit, held)
 		evidence.retainTransmission(raw, wall)
+		if held.ready {
+			// Kept now: the exchange may end before this byte's transmission is read.
+			evidence.retainTransmission([]byte{held.value}, wall)
+			held.retained = true
+		}
 		if len(raw) == 0 || raw[0] == unit {
 			return raw, err
 		}
@@ -345,11 +362,16 @@ func (e *RTUProductionEndpoint) skipBufferedForeignUnits(ctx context.Context, un
 
 // readPrivateFrame reads one transmission through the inter-frame gap. Only
 // transmissions starting with the addressed unit go through the RTU decoder.
+// Receipt offsets are the times the host read the bytes, so such a
+// transmission has the host allowance between bytes until its CRC is valid; a
+// private function has no known length, so a valid CRC followed by the
+// inter-frame silence ends it.
 func (e *RTUProductionEndpoint) readPrivateFrame(ctx context.Context, unit byte, held *rtuHeldByte) ([]byte, time.Time, error) {
 	var raw []byte
 	var decoder *RTUFrameDecoder
 	var receiptWall time.Time
 	var lastOffset time.Duration
+	complete := false // the addressed unit's bytes so far have a valid CRC
 	for {
 		var v byte
 		var offset time.Duration
@@ -366,28 +388,32 @@ func (e *RTUProductionEndpoint) readPrivateFrame(ctx context.Context, unit byte,
 			readCtx := ctx
 			cancelRead := func() {}
 			if len(raw) != 0 {
-				readCtx, cancelRead = context.WithTimeout(ctx, e.timing.InterFrame())
+				silence := e.timing.InterFrame()
+				if decoder != nil && !complete {
+					silence = max(silence, e.timing.readInterCharacter)
+				}
+				readCtx, cancelRead = context.WithTimeout(ctx, silence)
 			}
 			v, offset, readErr = e.stream.ReadRTUByte(readCtx)
 			cancelRead()
 		}
 		if readErr == nil {
-			if len(raw) != 0 && decoder == nil {
-				if offset-lastOffset >= e.timing.InterFrame() {
-					*held = rtuHeldByte{ready: true, value: v, offset: offset}
-					return raw, receiptWall, nil
-				}
-				if len(raw) == MaxRTUADUSize {
-					return raw, receiptWall, protocolError(ErrorInvalidRange, 0, 0, "rtu_buffer", -1)
-				}
+			if len(raw) != 0 && (decoder == nil || complete) && offset-lastOffset >= e.timing.InterFrame() {
+				*held = rtuHeldByte{ready: true, value: v, offset: offset}
+				return raw, receiptWall, nil
+			}
+			if decoder == nil && len(raw) == MaxRTUADUSize {
+				return raw, receiptWall, protocolError(ErrorInvalidRange, 0, 0, "rtu_buffer", -1)
 			}
 			raw = append(raw, v)
 			lastOffset = offset
 			if len(raw) == 1 {
 				receiptWall = time.Now()
 				if v == unit {
+					timing := e.timing
+					timing.interCharacter = timing.readInterCharacter
 					var err error
-					decoder, err = NewRTUFrameDecoder(e.timing)
+					decoder, err = NewRTUFrameDecoder(timing)
 					if err != nil {
 						return raw, receiptWall, err
 					}
@@ -397,6 +423,8 @@ func (e *RTUProductionEndpoint) readPrivateFrame(ctx context.Context, unit byte,
 				if err := decoder.FeedByte(offset, v); err != nil {
 					return raw, receiptWall, err
 				}
+				_, err := decodeRTUADU(raw)
+				complete = err == nil
 			}
 			continue
 		}

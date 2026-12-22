@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"sync"
@@ -837,5 +838,268 @@ func TestPrivateForeignListenUsesResponseTimeout(t *testing.T) {
 	}
 	if !reflect.DeepEqual(evidence.ResponseADUs, [][]byte{foreign}) {
 		t.Fatalf("retained transmissions = %x, want %x", evidence.ResponseADUs, foreign)
+	}
+}
+
+// pausedReplyStream delivers scripted bytes after the request on a virtual
+// receipt timeline. silence[i] separates byte i from the byte before it. A
+// buffered stream models a host that paused after the bytes had arrived: each
+// read returns at once and only the offsets show the pause. Otherwise the bytes
+// arrive late, and a read whose wait is shorter than the remaining silence
+// expires, without real sleeps. The wait is measured from the previous return,
+// so scheduling delay can only lengthen it.
+type pausedReplyStream struct {
+	configuredGapStream // supplies RTUOffset and the offset it reports
+	buffered            bool
+	silence             []time.Duration
+	lastByte            time.Duration
+	returned            time.Time
+	writes              int
+}
+
+const pausedReplyCharacter = 100 * time.Microsecond
+
+// pausedReplyArrivals names the two ways a host pause reaches the endpoint.
+var pausedReplyArrivals = map[string]bool{"late": false, "buffered": true}
+
+// pausedReply joins frames back to back on the virtual timeline.
+func pausedReply(frames ...[]byte) *pausedReplyStream {
+	stream := &pausedReplyStream{configuredGapStream: configuredGapStream{frame: bytes.Join(frames, nil)}}
+	for range stream.frame {
+		stream.silence = append(stream.silence, pausedReplyCharacter)
+	}
+	return stream
+}
+
+func (s *pausedReplyStream) WriteRTU(_ context.Context, frame []byte) (int, error) {
+	s.writes++
+	s.returned = time.Now()
+	return len(frame), nil
+}
+
+func (s *pausedReplyStream) ReadRTUByte(ctx context.Context) (byte, time.Duration, error) {
+	deadline, bounded := ctx.Deadline()
+	if s.writes == 0 || !bounded {
+		<-ctx.Done()
+		return 0, s.offset, ctx.Err()
+	}
+	wait := deadline.Sub(s.returned)
+	if s.index == len(s.frame) {
+		<-ctx.Done()
+		s.offset, s.returned = s.offset+wait, time.Now()
+		return 0, s.offset, ctx.Err()
+	}
+	if !s.buffered && s.silence[s.index] > wait {
+		s.silence[s.index] -= wait
+		s.offset, s.returned = s.offset+wait, time.Now()
+		return 0, s.offset, context.DeadlineExceeded
+	}
+	s.offset += s.silence[s.index]
+	s.lastByte, s.returned = s.offset, time.Now()
+	s.index++
+	return s.frame[s.index-1], s.offset, nil
+}
+
+func pausedReplyEndpoint(t *testing.T, stream RTUByteStream, baud uint32, safety time.Duration) *RTUProductionEndpoint {
+	t.Helper()
+	config := privateProductionConfig(t, RTUPrivateFunctionConfig{Admission: &privateProductionAdmission{admit: true}, MaxResponses: 2})
+	timingConfig := RTUTimingConfig{Baud: baud, DataBits: 8, Parity: RTUParityEven, StopBits: 1, MaxResponseLatency: time.Second, MaxQuiescence: time.Second + time.Millisecond}
+	if safety != 0 {
+		timingConfig.InterCharacterSafety = safety
+		timingConfig.InterFrameSafety = safety + time.Millisecond
+	}
+	timing, err := NewRTUTiming(timingConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Timing, config.Serial.Baud, config.ResponseTimeout = timing, baud, time.Second
+	endpoint, err := newRTUProductionEndpoint(config, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return endpoint
+}
+
+func TestPrivateReplySurvivesHostPause(t *testing.T) {
+	request := privateProductionRequest(t, privateProductionCode, privateProductionPayload)
+	reply := privateProductionFrame(t, 1, privateProductionCode, []byte{0x06, 0x32, 0x04, 0x12, 0x02, 0x08, 0x01})
+	// A private function has no known length, so a prefix with a valid CRC
+	// followed by silence is a whole frame. The fixture has none.
+	for end := 1; end < len(reply); end++ {
+		if _, err := decodeRTUADU(reply[:end]); err == nil {
+			t.Fatalf("fixture %x has a CRC-valid prefix of %d bytes", reply, end)
+		}
+	}
+	pauses := []time.Duration{time.Millisecond, 5 * time.Millisecond, 15 * time.Millisecond}
+	// Each plan lists the pauses of one reply by the byte they precede.
+	var plans []map[int]time.Duration
+	for position := 1; position < len(reply); position++ {
+		all := map[int]time.Duration{}
+		for i, pause := range pauses {
+			plans = append(plans, map[int]time.Duration{position: pause})
+			all[1+(position-1+i)%(len(reply)-1)] = pause
+		}
+		plans = append(plans, all)
+	}
+	for _, baud := range []uint32{9600, 115200} {
+		for arrival, buffered := range pausedReplyArrivals {
+			for _, plan := range plans {
+				t.Run(fmt.Sprintf("%d/%s/%v", baud, arrival, plan), func(t *testing.T) {
+					stream := pausedReply(reply)
+					stream.buffered = buffered
+					for position, pause := range plan {
+						stream.silence[position] = pause
+					}
+					endpoint := pausedReplyEndpoint(t, stream, baud, 0)
+					responses, evidence, err := endpoint.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), nil)
+					if err != nil || endpoint.fenced || stream.writes != 1 || !evidence.Current || !evidence.IntegrityValid || evidence.TerminalOutcome != "success" {
+						t.Fatalf("exchange = %v %#v", err, evidence)
+					}
+					if len(responses) != 1 || !bytes.Equal(responses[0].Bytes(), reply) || !reflect.DeepEqual(evidence.ResponseADUs, [][]byte{reply}) {
+						t.Fatalf("responses = %#v, evidence = %x", responses, evidence.ResponseADUs)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestPrivateReplyPairStaysTwoFrames(t *testing.T) {
+	request := privateProductionRequest(t, privateProductionCode, privateProductionPayload)
+	echo := privateProductionFrame(t, 1, privateProductionCode, privateProductionPayload)
+	terminal := privateProductionFrame(t, 1, privateProductionCode, []byte{0x06, 0x32, 0x04})
+	interFrame := pausedReplyEndpoint(t, pausedReply(), 115200, 0).timing.InterFrame()
+	for _, boundary := range []time.Duration{interFrame, 5 * time.Millisecond, 15 * time.Millisecond, 30 * time.Millisecond} {
+		for arrival, buffered := range pausedReplyArrivals {
+			t.Run(arrival+"/"+boundary.String(), func(t *testing.T) {
+				stream := pausedReply(echo, terminal)
+				stream.buffered = buffered
+				stream.silence[len(echo)] = boundary
+				stream.silence[2] = 5 * time.Millisecond
+				stream.silence[len(echo)+2] = 5 * time.Millisecond
+				endpoint := pausedReplyEndpoint(t, stream, 115200, 0)
+				responses, evidence, err := endpoint.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), echoThenTerminal(request))
+				if err != nil || endpoint.fenced || evidence.TerminalOutcome != "success" {
+					t.Fatalf("exchange = %v %#v", err, evidence)
+				}
+				if len(responses) != 2 || !bytes.Equal(responses[0].Bytes(), echo) || !bytes.Equal(responses[1].Bytes(), terminal) || !reflect.DeepEqual(evidence.ResponseADUs, [][]byte{echo, terminal}) {
+					t.Fatalf("responses = %#v, evidence = %x", responses, evidence.ResponseADUs)
+				}
+			})
+		}
+	}
+}
+
+// A valid CRC is followed by the inter-frame silence only, not by the host
+// allowance. A byte already read when that silence ends the terminal reply
+// stays in the evidence, although no transmission is read for it.
+func TestPrivateReplyValidCRCEndsAtInterFrame(t *testing.T) {
+	request := privateProductionRequest(t, privateProductionCode, privateProductionPayload)
+	terminal := privateProductionFrame(t, 1, privateProductionCode, []byte{0x06})
+	later := privateProductionFrame(t, 1, privateProductionCode, []byte{0x07})
+	stream := pausedReply(terminal, later)
+	stream.buffered, stream.silence[len(terminal)] = true, 5*time.Millisecond
+	endpoint := pausedReplyEndpoint(t, stream, 115200, 0)
+	responses, evidence, err := endpoint.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), nil)
+	if err != nil || len(responses) != 1 || !bytes.Equal(responses[0].Bytes(), terminal) || !reflect.DeepEqual(evidence.ResponseADUs, [][]byte{terminal, later[:1]}) {
+		t.Fatalf("exchange = %v %#v %x", err, responses, evidence.ResponseADUs)
+	}
+	// Scheduling delay can only lengthen a measured wait, so the shortest of a
+	// few exchanges is the one the endpoint asked for.
+	shortest := time.Duration(1<<63 - 1)
+	for range 5 {
+		stream = pausedReply(terminal)
+		endpoint = pausedReplyEndpoint(t, stream, 115200, 0)
+		if _, _, err := endpoint.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), nil); err != nil {
+			t.Fatal(err)
+		}
+		shortest = min(shortest, stream.offset-stream.lastByte)
+	}
+	if shortest < endpoint.timing.InterFrame() || shortest >= endpoint.timing.readInterCharacter {
+		t.Fatalf("silence waited = %s", shortest)
+	}
+}
+
+// Damaged and cut-short replies keep their error and end within the host
+// allowance. A pause beyond the allowance, or beyond an explicit
+// InterCharacterSafety, still faults. An empty field expects success.
+func TestPrivateReplyFaultsWithinHostAllowance(t *testing.T) {
+	request := privateProductionRequest(t, privateProductionCode, privateProductionPayload)
+	reply := privateProductionFrame(t, 1, privateProductionCode, []byte{0x06, 0x32, 0x04})
+	damaged := cloneBytes(reply)
+	damaged[len(damaged)-1] ^= 0xff
+	const paused = 3 // the byte that each pause precedes
+	for _, tc := range []struct {
+		name, field   string
+		frame         []byte
+		safety, pause time.Duration
+		retained      []byte
+	}{
+		{name: "wrong CRC", field: "crc16", frame: damaged, retained: damaged},
+		{name: "cut after unit", field: "rtu_adu_length", frame: reply[:1], retained: reply[:1]},
+		{name: "cut after three bytes", field: "rtu_adu_length", frame: reply[:3], retained: reply[:3]},
+		{name: "cut before last byte", field: "crc16", frame: reply[:len(reply)-1], retained: reply[:len(reply)-1]},
+		{name: "default allowance exceeded", field: "rtu_inter_character_gap", frame: reply, pause: 300 * time.Millisecond, retained: reply[:paused+1]},
+		{name: "default allowance exceeded by little", field: "rtu_inter_character_gap", frame: reply, pause: 21 * time.Millisecond, retained: reply[:paused+1]},
+		{name: "explicit safety exceeded", field: "rtu_inter_character_gap", frame: reply, safety: 2 * time.Millisecond, pause: 5 * time.Millisecond, retained: reply[:paused+1]},
+		{name: "explicit safety kept", frame: reply, safety: 30 * time.Millisecond, pause: 25 * time.Millisecond, retained: reply},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := pausedReply(tc.frame)
+			if tc.pause != 0 {
+				// Buffered bytes make the receipt offsets alone decide.
+				stream.buffered, stream.silence[paused] = true, tc.pause
+			}
+			endpoint := pausedReplyEndpoint(t, stream, 115200, tc.safety)
+			_, evidence, err := endpoint.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), nil)
+			if !reflect.DeepEqual(evidence.ResponseADUs, [][]byte{tc.retained}) {
+				t.Fatalf("evidence = %x, want %x (%v)", evidence.ResponseADUs, tc.retained, err)
+			}
+			if tc.field == "" {
+				if err != nil || endpoint.fenced {
+					t.Fatalf("exchange = %v %#v", err, evidence)
+				}
+				return
+			}
+			var protocolErr *ProtocolError
+			if !errors.As(err, &protocolErr) || protocolErr.Field != tc.field || !endpoint.fenced || evidence.IntegrityValid || evidence.TerminalOutcome != "transport_fault" {
+				t.Fatalf("exchange = %v %#v", err, evidence)
+			}
+			// The upper bound leaves room for host scheduling only.
+			allowance := endpoint.timing.readInterCharacter
+			if waited := stream.offset - stream.lastByte; tc.pause == 0 && (waited < allowance || waited > allowance+200*time.Millisecond) {
+				t.Fatalf("silence waited = %s, allowance = %s", waited, allowance)
+			}
+		})
+	}
+}
+
+// Another unit's frame is still split at the inter-frame silence. When the rest
+// starts with the addressed unit's byte it is read as a damaged reply: the
+// exchange faults and fences, and a reply that follows inside the host
+// allowance is retained with it.
+func TestPrivateReplyPausedForeignFrameRestFaults(t *testing.T) {
+	request := privateProductionRequest(t, privateProductionCode, privateProductionPayload)
+	foreign := privateProductionFrame(t, 2, privateProductionCode, []byte{0x55, 0x01, 0x66})
+	reply := privateProductionFrame(t, 1, privateProductionCode, []byte{0x06})
+	const split = 3 // foreign[split] is the addressed unit's byte
+	joined := append(cloneBytes(foreign[split:]), reply...)
+	// A reply inside the allowance is joined to the rest; a later one is not read.
+	for before, want := range map[time.Duration][][]byte{
+		5 * time.Millisecond:   {foreign[:split], joined},
+		300 * time.Millisecond: {foreign[:split], foreign[split:]},
+	} {
+		stream := pausedReply(foreign, reply)
+		stream.silence[split] = 5 * time.Millisecond
+		stream.silence[len(foreign)] = before
+		endpoint := pausedReplyEndpoint(t, stream, 115200, 0)
+		responses, evidence, err := endpoint.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), nil)
+		var protocolErr *ProtocolError
+		if !errors.As(err, &protocolErr) || protocolErr.Field != "crc16" || responses != nil || !endpoint.fenced || evidence.TerminalOutcome != "transport_fault" {
+			t.Fatalf("reply after %s: exchange = %v %#v", before, err, evidence)
+		}
+		if !reflect.DeepEqual(evidence.ResponseADUs, want) {
+			t.Fatalf("reply after %s: evidence = %x, want %x", before, evidence.ResponseADUs, want)
+		}
 	}
 }

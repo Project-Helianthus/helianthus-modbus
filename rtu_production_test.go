@@ -37,7 +37,7 @@ func (s *chunkedReadStream) RTUOffset() time.Duration {
 }
 
 func (s *chunkedReadStream) ReadRTUByte(ctx context.Context) (byte, time.Duration, error) {
-	if s.index == len(s.frame) {
+	if s.started.IsZero() || s.index == len(s.frame) {
 		<-ctx.Done()
 		return 0, s.RTUOffset(), ctx.Err()
 	}
@@ -154,19 +154,25 @@ func TestRTUProductionLengthFramingRejectsCorruptionAndTruncation(t *testing.T) 
 // configuredGapStream scripts receipt offsets, not OS timeout delivery.
 // A synthetic timeout supplies the final idle guard without waiting.
 type configuredGapStream struct {
-	frame   []byte
-	offsets []time.Duration
-	index   int
-	offset  time.Duration
+	frame     []byte
+	offsets   []time.Duration
+	index     int
+	offset    time.Duration
+	requested bool
 }
 
 func (s *configuredGapStream) WriteRTU(_ context.Context, frame []byte) (int, error) {
+	s.requested = true
 	return len(frame), nil
 }
 
 func (s *configuredGapStream) RTUOffset() time.Duration { return s.offset }
 
-func (s *configuredGapStream) ReadRTUByte(_ context.Context) (byte, time.Duration, error) {
+func (s *configuredGapStream) ReadRTUByte(ctx context.Context) (byte, time.Duration, error) {
+	if !s.requested {
+		<-ctx.Done()
+		return 0, s.offset, ctx.Err()
+	}
 	if s.index == len(s.frame) {
 		s.offset += 40 * time.Millisecond
 		return 0, s.offset, context.DeadlineExceeded
@@ -268,12 +274,15 @@ func TestRTUProductionReadResponseHeaderLengths(t *testing.T) {
 	}
 }
 
+// productionStream scripts a responder: its bytes follow a request and are not
+// on the line before one.
 type productionStream struct {
-	mu     sync.Mutex
-	bytes  []byte
-	offset time.Duration
-	writes [][]byte
-	short  bool
+	mu        sync.Mutex
+	bytes     []byte
+	offset    time.Duration
+	writes    [][]byte
+	short     bool
+	requested bool
 }
 type productionAdmission bool
 
@@ -304,6 +313,7 @@ func (s *productionStream) WriteRTU(_ context.Context, b []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.writes = append(s.writes, cloneBytes(b))
+	s.requested = true
 	if s.short {
 		return 1, nil
 	}
@@ -312,13 +322,15 @@ func (s *productionStream) WriteRTU(_ context.Context, b []byte) (int, error) {
 func (s *productionStream) ReadRTUByte(ctx context.Context) (byte, time.Duration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.bytes) > 0 {
+	if s.requested && len(s.bytes) > 0 {
 		b := s.bytes[0]
 		s.bytes = s.bytes[1:]
+		s.requested = len(s.bytes) > 0
 		s.offset += time.Millisecond
 		return b, s.offset, nil
 	}
 	<-ctx.Done()
+	s.requested = false
 	s.offset += 10 * time.Millisecond
 	return 0, s.offset, ctx.Err()
 }
@@ -648,5 +660,32 @@ func TestRTUTimingProductionReadHostAllowance(t *testing.T) {
 	}
 	if timing.readInterCharacter != config.InterCharacterSafety || timing.InterCharacter() != config.InterCharacterSafety || timing.InterFrame() != config.InterFrameSafety {
 		t.Fatal("explicit timing overrides lost")
+	}
+}
+
+func TestPrivateExchangeCountsSkippedFrames(t *testing.T) {
+	request := privateProductionRequest(t, privateProductionCode, privateProductionPayload)
+	echo := privateProductionFrame(t, 1, privateProductionCode, privateProductionPayload)
+	terminal := privateProductionFrame(t, 1, privateProductionCode, []byte{0x06})
+	foreign := foreignTraffic(t)
+	for name, tc := range map[string]struct {
+		segments [][]byte
+		want     int
+	}{
+		"none":            {[][]byte{echo, terminal}, 0},
+		"before the send": {[][]byte{foreign[0], foreign[1], echo, terminal}, 2},
+		"in the wait":     {[][]byte{echo, foreign[2], terminal}, 1},
+		"both":            {[][]byte{foreign[0], echo, foreign[1][:3], foreign[2], terminal}, 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stream := &privateProductionStream{}
+			stream.queue(tc.segments...)
+			e := privateProductionEndpoint(t, stream, &privateProductionAdmission{admit: true}, 2)
+			_, evidence, err := e.ExchangePrivateFunction(context.Background(), 1, request, DefaultPrivateFunctionResponsePolicy(), echoThenTerminal(request))
+			stored, ok := e.LastPrivateFunctionEvidence()
+			if err != nil || !ok || evidence.SkippedFrames != tc.want || stored.SkippedFrames != tc.want {
+				t.Fatalf("exchange = %v, skipped = %d, want %d", err, evidence.SkippedFrames, tc.want)
+			}
+		})
 	}
 }

@@ -75,7 +75,11 @@ type RTUReadEvidence struct {
 	// RequestADU retains the exact outgoing frame bytes.
 	RequestADU []byte
 	// ResponseADU retains the received frame bytes, including failure evidence when available.
+	// A read that got no byte of the addressed unit retains the latest transmission
+	// of another unit, which the timeout may have cut.
 	ResponseADU []byte
+	// SkippedFrames is the number of transmissions of other units passed over.
+	SkippedFrames int
 	// SentAt is the stream-relative monotonic offset at send, expressed as a duration.
 	SentAt time.Duration
 	// ReceivedAt is the monotonic completion offset when populated, expressed as a duration.
@@ -121,6 +125,8 @@ type RTUProductionEndpoint struct {
 	private           RTUPrivateFunctionConfig
 	lastPrivate       RTUPrivateFunctionEvidence
 	haveLastPrivate   bool
+	lastWrite         RTUWriteEvidence
+	haveLastWrite     bool
 }
 
 // OpenRTUProductionEndpoint opens the explicit Linux serial configuration only
@@ -163,6 +169,11 @@ func ValidateRTUProductionConfig(config RTUProductionConfig) error {
 }
 
 // Read performs exactly one FC03/FC04 send attempt and returns immutable evidence.
+// It sends only on an idle line: transmissions of other units are skipped before
+// the send and while the answer is awaited. A byte of the addressed unit that is
+// waiting before the send fences the generation and nothing is sent. The quiet
+// check lasts one character time: a host that delays the reading goroutine
+// longer can leave bytes it has already received unread.
 func (e *RTUProductionEndpoint) Read(ctx context.Context, unit byte, request ReadRegistersRequest) (ReadRegistersResponse, RTUReadEvidence, error) {
 	if e == nil || ctx == nil {
 		return ReadRegistersResponse{}, RTUReadEvidence{}, errRTUSessionState
@@ -192,6 +203,11 @@ func (e *RTUProductionEndpoint) Read(ctx context.Context, unit byte, request Rea
 	e.nextID++
 	evidence := RTUReadEvidence{Endpoint: e.endpoint, Generation: e.generation, RequestID: e.nextID, UnitID: unit, Function: request.Function(), Offset: request.Offset(), Quantity: request.Quantity(), RequestADU: cloneBytes(frame), SentAt: e.stream.RTUOffset(), ClockEpoch: "system-monotonic-v1"}
 	e.mu.Unlock()
+	dropped, err := e.listenBeforeRegisterRequest(ctx, unit, &evidence.SkippedFrames)
+	if err != nil {
+		return ReadRegistersResponse{}, e.finish(evidence, dropped.raw, dropped.wall, false, "transport_fault", true), err
+	}
+	evidence.SentAt = e.stream.RTUOffset()
 	written, writeErr := e.stream.WriteRTU(ctx, frame)
 	if writeErr != nil || written != len(frame) {
 		if writeErr == nil {
@@ -199,7 +215,7 @@ func (e *RTUProductionEndpoint) Read(ctx context.Context, unit byte, request Rea
 		}
 		return ReadRegistersResponse{}, e.finish(evidence, nil, time.Time{}, false, "write_fault", true), writeErr
 	}
-	response, raw, receiveAt, receiptWall, err := e.receive(ctx, unit, request)
+	response, raw, receiveAt, receiptWall, err := e.receive(ctx, unit, request, &evidence.SkippedFrames)
 	if err != nil {
 		var pe *ProtocolError
 		if errors.As(err, &pe) && pe.Kind == ErrorExceptionResponse {
@@ -212,8 +228,8 @@ func (e *RTUProductionEndpoint) Read(ctx context.Context, unit byte, request Rea
 	return response, e.finish(evidence, raw, receiptWall, true, "success", false), nil
 }
 
-func (e *RTUProductionEndpoint) receive(ctx context.Context, unit byte, request ReadRegistersRequest) (ReadRegistersResponse, []byte, time.Duration, time.Time, error) {
-	raw, offset, receiptWall, err := e.receiveAcceptedFrame(ctx, request.Function(), func(raw []byte) (int, error) {
+func (e *RTUProductionEndpoint) receive(ctx context.Context, unit byte, request ReadRegistersRequest, skipped *int) (ReadRegistersResponse, []byte, time.Duration, time.Time, error) {
+	raw, offset, receiptWall, err := e.receiveAcceptedFrame(ctx, unit, request.Function(), skipped, func(raw []byte) (int, error) {
 		return rtuReadResponseLength(request, raw)
 	})
 	if err != nil {

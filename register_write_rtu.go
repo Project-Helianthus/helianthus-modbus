@@ -3,7 +3,43 @@ package modbus
 import (
 	"context"
 	"errors"
+	"fmt"
 )
+
+// RTUWriteEvidence is an immutable-by-value terminal receipt of one admitted
+// register or coil write that reached the listen before its send.
+type RTUWriteEvidence struct {
+	// Endpoint identifies the configured transport owner; it carries no vendor meaning.
+	Endpoint string
+	// Generation identifies the endpoint lifecycle that admitted the write.
+	Generation uint64
+	// RequestID identifies the operation within its owning endpoint.
+	RequestID uint64
+	// UnitID retains the addressed unit byte.
+	UnitID byte
+	// Function identifies the write function.
+	Function FunctionCode
+	// RequestADU retains the exact request frame; TerminalOutcome and the returned
+	// error tell whether it was sent.
+	RequestADU []byte
+	// SkippedFrames is the number of transmissions of other units passed over.
+	SkippedFrames int
+	// TerminalOutcome is "success", "exception", "write_fault" or "transport_fault".
+	TerminalOutcome string
+}
+
+func (e RTUWriteEvidence) copy() RTUWriteEvidence {
+	e.RequestADU = cloneBytes(e.RequestADU)
+	return e
+}
+
+// LastWriteEvidence returns a copy of the latest write receipt. It is historical
+// and cannot be rebound to a successor write.
+func (e *RTUProductionEndpoint) LastWriteEvidence() (RTUWriteEvidence, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lastWrite.copy(), e.haveLastWrite
+}
 
 // WriteSingleCoil writes one coil on the configured RTU endpoint.
 func (e *RTUProductionEndpoint) WriteSingleCoil(
@@ -167,32 +203,61 @@ func (e *RTUProductionEndpoint) recheckRTURegisterWrite(generation uint64) error
 	return nil
 }
 
+// finishRTURegisterWrite sends the request once, on an idle line, and waits for
+// its answer past transmissions of other units.
 func (e *RTUProductionEndpoint) finishRTURegisterWrite(ctx context.Context, unit byte, pdu, frame []byte) ([]byte, error) {
+	evidence := e.newRTUWriteEvidence(unit, FunctionCode(pdu[0]), frame)
+	if _, err := e.listenBeforeRegisterRequest(ctx, unit, &evidence.SkippedFrames); err != nil {
+		// A write that the caller ended before the send keeps its generation.
+		e.finishWrite(evidence, "transport_fault", ctx.Err() == nil)
+		return nil, fmt.Errorf("%w: %w", errRegisterWriteUnsent, err)
+	}
 	written, writeErr := e.stream.WriteRTU(ctx, frame)
 	if writeErr != nil || written != len(frame) {
 		if written == 0 && (errors.Is(writeErr, context.Canceled) || errors.Is(writeErr, context.DeadlineExceeded)) {
+			e.finishWrite(evidence, "write_fault", false)
 			return nil, errRegisterWriteUnsent
 		}
-		e.fenceGeneration()
+		e.finishWrite(evidence, "write_fault", true)
 		return nil, errRegisterWriteIndeterminate
 	}
-	raw, _, _, err := e.receiveAcceptedFrame(ctx, FunctionCode(pdu[0]), func(raw []byte) (int, error) {
+	raw, _, _, err := e.receiveAcceptedFrame(ctx, unit, FunctionCode(pdu[0]), &evidence.SkippedFrames, func(raw []byte) (int, error) {
 		return rtuWriteResponseLength(FunctionCode(pdu[0]), raw)
 	})
 	if err != nil {
-		e.fenceGeneration()
+		e.finishWrite(evidence, "transport_fault", true)
 		return nil, errRegisterWriteIndeterminate
 	}
 	reply, replyErr := correlateRTUWriteReply(unit, pdu, raw)
 	if replyErr != nil {
 		var protocolErr *ProtocolError
 		if errors.As(replyErr, &protocolErr) && protocolErr.Kind == ErrorExceptionResponse {
+			e.finishWrite(evidence, "exception", false)
 			return nil, replyErr
 		}
-		e.fenceGeneration()
+		e.finishWrite(evidence, "transport_fault", true)
 		return nil, errRegisterWriteIndeterminate
 	}
+	e.finishWrite(evidence, "success", false)
 	return reply, nil
+}
+
+func (e *RTUProductionEndpoint) newRTUWriteEvidence(unit byte, function FunctionCode, frame []byte) RTUWriteEvidence {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.nextID++
+	return RTUWriteEvidence{Endpoint: e.endpoint, Generation: e.generation, RequestID: e.nextID, UnitID: unit, Function: function, RequestADU: cloneBytes(frame)}
+}
+
+func (e *RTUProductionEndpoint) finishWrite(evidence RTUWriteEvidence, outcome string, fence bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	evidence.TerminalOutcome = outcome
+	if fence {
+		e.fenceLocked()
+	}
+	e.lastWrite = evidence.copy()
+	e.haveLastWrite = true
 }
 
 func rtuWriteResponseLength(function FunctionCode, raw []byte) (int, error) {

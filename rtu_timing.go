@@ -46,7 +46,7 @@ type RTUTimingConfig struct {
 	// InterFrameSafety too: the existing t1.5 < t3.5 validation still applies.
 	// Generic frame decoders and opaque sessions use t1.5 plus its configured
 	// safety increase, without the host allowance, as do transmissions of
-	// another unit that the private-function exchange skips.
+	// another unit that a read, write or private-function exchange skips.
 	InterCharacterSafety time.Duration
 	// InterFrameSafety overrides the inter-frame interval when nonzero; it cannot shorten the base
 	// interval.

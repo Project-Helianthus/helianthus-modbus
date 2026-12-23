@@ -95,6 +95,8 @@ var errRTUPrivateFunctionClassifier = errors.New("rtu private-function classifie
 // at least one frame starting with the addressed unit was retained and every
 // such frame passed RTU integrity and function correlation, including any
 // correlated exception. Skipped transmissions do not affect that result.
+// SkippedFrames counts the transmissions of other units that the exchange read to
+// their end and passed over.
 type RTUPrivateFunctionEvidence struct {
 	// Endpoint identifies the configured transport owner; it carries no vendor meaning.
 	Endpoint string
@@ -111,6 +113,8 @@ type RTUPrivateFunctionEvidence struct {
 	// ResponseADUs retains received transmissions in arrival order, including skipped bytes
 	// and any partial or failing final frame.
 	ResponseADUs [][]byte
+	// SkippedFrames is the number of transmissions of other units passed over.
+	SkippedFrames int
 	// SentAt is the stream-relative monotonic offset at send, expressed as a duration.
 	SentAt time.Duration
 	// ReceivedAt is the monotonic completion offset when populated, expressed as a duration.
@@ -223,7 +227,7 @@ func (e *RTUProductionEndpoint) ExchangePrivateFunction(
 	evidence := RTUPrivateFunctionEvidence{Endpoint: e.endpoint, Generation: e.generation, RequestID: e.nextID, UnitID: unit, Function: function, RequestADU: cloneBytes(frame), SentAt: e.stream.RTUOffset(), ClockEpoch: "system-monotonic-v1"}
 	e.mu.Unlock()
 
-	held, skipErr := e.skipBufferedForeignUnits(ctx, unit, &evidence)
+	held, skipErr := e.skipBufferedForeignUnits(ctx, unit, &evidence.SkippedFrames, evidence.retainTransmission)
 	if skipErr != nil {
 		return nil, e.finishPrivate(evidence, false, "transport_fault", true), skipErr
 	}
@@ -324,12 +328,16 @@ func (e *RTUProductionEndpoint) waitPrivateResponse(ctx context.Context, unit by
 		if err != nil {
 			return nil, err
 		}
+		evidence.SkippedFrames++
 	}
 }
 
-// skipBufferedForeignUnits listens through foreign transmissions. One quiet
-// character time or the addressed unit's first byte ends the listen.
-func (e *RTUProductionEndpoint) skipBufferedForeignUnits(ctx context.Context, unit byte, evidence *RTUPrivateFunctionEvidence) (rtuHeldByte, error) {
+// skipBufferedForeignUnits listens through foreign transmissions before a
+// request is sent; reads, writes and private functions share it. One quiet
+// character time or the addressed unit's first byte ends the listen. The listen
+// has one response timeout, however many transmissions it skips. retain, when
+// set, receives the bytes of each transmission.
+func (e *RTUProductionEndpoint) skipBufferedForeignUnits(ctx context.Context, unit byte, skipped *int, retain func([]byte, time.Time)) (rtuHeldByte, error) {
 	listen, cancel := context.WithTimeout(ctx, e.timeout)
 	defer cancel()
 	var held rtuHeldByte
@@ -350,8 +358,11 @@ func (e *RTUProductionEndpoint) skipBufferedForeignUnits(ctx context.Context, un
 			return held, nil
 		}
 		raw, wall, err := e.readPrivateFrame(listen, unit, &held)
-		evidence.retainTransmission(raw, wall)
+		if retain != nil {
+			retain(raw, wall)
+		}
 		if err == nil {
+			*skipped++
 			err = listen.Err()
 		}
 		if err != nil {

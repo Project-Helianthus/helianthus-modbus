@@ -24,6 +24,7 @@ type privateProductionStream struct {
 	writes        [][]byte
 	queuedAtWrite [][]byte
 	short         bool
+	requested     bool
 }
 
 func (s *privateProductionStream) WriteRTU(_ context.Context, b []byte) (int, error) {
@@ -38,6 +39,7 @@ func (s *privateProductionStream) WriteRTU(_ context.Context, b []byte) (int, er
 	}
 	s.queuedAtWrite = queued
 	s.writes = append(s.writes, cloneBytes(b))
+	s.requested = true
 	if s.short {
 		return 1, nil
 	}
@@ -46,7 +48,8 @@ func (s *privateProductionStream) WriteRTU(_ context.Context, b []byte) (int, er
 
 func (s *privateProductionStream) ReadRTUByte(ctx context.Context) (byte, time.Duration, error) {
 	s.mu.Lock()
-	if len(s.segments) > 0 && len(s.segments[0]) > 0 {
+	held := len(s.segments) > 0 && !s.requested && scriptedRegisterReply(s.segments[0])
+	if !held && len(s.segments) > 0 && len(s.segments[0]) > 0 {
 		b := s.segments[0][0]
 		s.segments[0] = s.segments[0][1:]
 		s.offset += time.Millisecond
@@ -58,7 +61,7 @@ func (s *privateProductionStream) ReadRTUByte(ctx context.Context) (byte, time.D
 	<-ctx.Done()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.segments) > 0 {
+	if !held && len(s.segments) > 0 {
 		s.segments = s.segments[1:]
 	}
 	s.offset += 10 * time.Millisecond
@@ -74,7 +77,7 @@ func (s *privateProductionStream) RTUOffset() time.Duration {
 func (s *privateProductionStream) queue(segments ...[]byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.segments = nil
+	s.segments, s.requested = nil, false
 	for _, segment := range segments {
 		s.segments = append(s.segments, cloneBytes(segment))
 	}

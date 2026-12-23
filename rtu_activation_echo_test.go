@@ -34,6 +34,7 @@ type activationEchoStream struct {
 	blockWrite <-chan struct{}
 	entered    chan struct{}
 	signaled   bool
+	answer     []byte // follows the next write, as a reply follows its request
 }
 
 func newActivationEchoStream() *activationEchoStream {
@@ -134,6 +135,8 @@ func (s *activationEchoStream) WriteRTU(ctx context.Context, frame []byte) (int,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.writes = append(s.writes, append([]byte(nil), frame...))
+	s.pending = append(s.pending, s.answer...)
+	s.answer = nil
 	if s.writeErr != nil {
 		return 0, s.writeErr
 	}
@@ -343,7 +346,7 @@ func TestRTUActivationEchoWritesGreetingOnce(t *testing.T) {
 		t.Fatalf("last = %#v present %v", last, ok)
 	}
 	request := rtuReadRequest(t, FunctionReadHoldingRegisters)
-	stream.push(productionReadResponse(t, 1, request, []uint16{7, 8, 9}))
+	stream.answer = productionReadResponse(t, 1, request, []uint16{7, 8, 9})
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	_, readEvidence, readErr := endpoint.Read(ctx, 1, request)

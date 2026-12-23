@@ -83,6 +83,28 @@ order of frames an operation produces, which frame is terminal, and whether
 the operation is read-only are facts the selected codec and its admission
 supply.
 
+FC03/FC04 reads and the four register and coil writes share the serial pair
+with other devices by the same rules. Before the request, the endpoint listens:
+a transmission of another unit is read through the inter-frame silence and
+skipped, and the request is sent after one quiet character time. The listen has
+one response timeout. A line that never falls idle within it ends the exchange
+with nothing sent, which a write reports through `IsRegisterWriteUnsent`. A
+byte of the addressed unit that is waiting before the request is never taken as
+its answer: nothing is sent and the exchange ends with the session-state error.
+While the answer is awaited, transmissions of other units are skipped inside the
+one response timeout, which they do not extend. Damaged, over-long, and paused
+transmissions of other units behave as in the private-function exchange. The
+answer of the addressed unit keeps its length-delimited rule and host
+allowance, and the request is sent once. A failed listen fences the generation,
+except that a write whose caller ends its context during the listen keeps it.
+`SkippedFrames` counts the transmissions passed over, in the read evidence, the
+private-function evidence, and the write receipt that `LastWriteEvidence`
+returns. A read that got no byte of the addressed unit retains the latest
+transmission of another unit, which the timeout may have cut, in `ResponseADU`. The line is judged idle from the bytes
+the host has received, so a host that delivers them late can make a busy line
+look idle. A frame that another initiator sends to the same unit cannot be told
+from that unit's answer.
+
 `ExchangeActivationEcho` is a separate opt-in on that endpoint. The caller
 supplies opaque greeting, confirmation, and refusal sequences, an upstream
 admission consulted before each echo, and bounds for the number of echoes,

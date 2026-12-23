@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- RTU FC03/FC04 reads and register and coil writes skip a complete frame of
+  another unit and keep waiting for their answer, inside the same response
+  timeout. The request is sent only on an idle line; a byte of the addressed
+  unit that is already waiting ends the exchange with nothing sent. Read and
+  private-function evidence count the skipped frames in `SkippedFrames`, and
+  `LastWriteEvidence` returns the same count for a write.
 - A private-function reply that arrives whole is accepted when the host reads
   its bytes with a pause. While the CRC is not yet valid, a frame of the
   addressed unit has the host allowance that FC03/FC04 reads have,

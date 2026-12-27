@@ -323,7 +323,6 @@ type TCPConnectionOwner struct {
 	closingTombstone      *ownedRequest
 	earlyCompletions      map[uint64]uint16
 	retiredTransactions   *transactionSet
-	terminalFrame         *WireResponse
 	pendingFailures       []TCPReservation
 	generationAllocator   func() uint64
 	boundTransport        *TCPTransport
@@ -1105,16 +1104,11 @@ func (owner *TCPConnectionOwner) Correlate(
 	if owner.nextWireResponseID == 0 {
 		response, diagnosticErr := owner.newDiagnosticFrame(generation, adu)
 		owner.closed = true
-		if diagnosticErr == nil {
-			owner.terminalFrame = &response
+		exhausted := protocolError(ErrorInvalidRange, 0, 0, "wire_response_id", -1)
+		if diagnosticErr != nil {
+			return response, errors.Join(diagnosticErr, exhausted)
 		}
-		return response, errors.Join(diagnosticErr, protocolError(
-			ErrorInvalidRange,
-			0,
-			0,
-			"wire_response_id",
-			-1,
-		))
+		return response, &terminalFrameError{error: exhausted, frame: response}
 	}
 	request, active := owner.inFlight[adu.transactionID]
 	if active && !owner.closed {
@@ -1438,6 +1432,5 @@ func (owner *TCPConnectionOwner) Reconnect() uint64 {
 	owner.discardTombstones()
 	owner.earlyCompletions = make(map[uint64]uint16)
 	owner.retiredTransactions = nil
-	owner.terminalFrame = nil
 	return owner.generation
 }

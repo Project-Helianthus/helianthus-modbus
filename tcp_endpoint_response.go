@@ -58,16 +58,21 @@ func (owner *TCPConnectionOwner) discardTombstones() {
 	owner.closingTombstone = nil
 }
 
-// appendTerminalFrame adds, once, the frame whose examination used up the wire
-// response identifiers. The transport ends on that error without returning it.
-func (owner *TCPConnectionOwner) appendTerminalFrame(
-	responses []WireResponse,
-) []WireResponse {
-	owner.mu.Lock()
-	defer owner.mu.Unlock()
-	if owner.terminalFrame != nil {
-		responses = append(responses, *owner.terminalFrame)
-		owner.terminalFrame = nil
+// terminalFrameError ends a connection whose wire response identifiers are used
+// up. It carries the examined frame to the one read that received it.
+type terminalFrameError struct {
+	error
+	frame WireResponse
+}
+
+func (err *terminalFrameError) Unwrap() error { return err.error }
+
+// appendTerminalFrame adds the frame that ended this read. The transport ends on
+// that error without returning the frame.
+func appendTerminalFrame(responses []WireResponse, readErr error) []WireResponse {
+	var terminal *terminalFrameError
+	if errors.As(readErr, &terminal) {
+		responses = append(responses, terminal.frame)
 	}
 	return responses
 }
@@ -216,7 +221,7 @@ func (endpoint *TCPEndpoint) Read(
 	for {
 		currentResponses, currentTransition, currentAbandoned, currentErr :=
 			connection.transport.readResponsesUntil(ctx, deadline)
-		responses = owner.appendTerminalFrame(append(responses, currentResponses...))
+		responses = appendTerminalFrame(append(responses, currentResponses...), currentErr)
 		transition = mergeOwnerTransitions(transition, currentTransition)
 		if !errors.Is(currentErr, errReadDeadlineRearmed) {
 			abandoned = append(abandoned, currentAbandoned...)

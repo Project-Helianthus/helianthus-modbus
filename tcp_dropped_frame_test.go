@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -573,6 +574,100 @@ func TestReceiveBatchKeepsFrameThatExhaustsWireIdentity(t *testing.T) {
 	if received != 1 || !owner.Closed() {
 		t.Fatalf("receive events = %d, closed = %t", received, owner.Closed())
 	}
+}
+
+type pausedCloseConn struct {
+	net.Conn
+	closing chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (conn *pausedCloseConn) Unwrap() net.Conn { return conn.Conn }
+
+func (*pausedCloseConn) modbusTCPTrustedDecorator() {}
+
+func (conn *pausedCloseConn) Close() error {
+	conn.once.Do(func() {
+		close(conn.closing)
+		<-conn.release
+	})
+	return conn.Conn.Close()
+}
+
+func TestCanceledReadLeavesTerminalFrameToItsOwnRead(t *testing.T) {
+	endpoint, err := NewTCPEndpoint(endpointConfigForTest(&virtualTCPClock{}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = endpoint.Close() }()
+	client, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	paused := &pausedCloseConn{
+		Conn:    client,
+		closing: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	release := sync.OnceFunc(func() { close(paused.release) })
+	defer release()
+	connection, err := endpoint.openTestConnection(paused)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := endpoint.EnqueueRead(
+		endpointPlan(t, connection, 20*time.Second, 1, 10),
+	); err != nil {
+		t.Fatal(err)
+	}
+	dispatch, ok := endpoint.Dispatch()
+	if !ok {
+		t.Fatal("dispatch missing")
+	}
+	wire := endpointWriteOne(t, endpoint, dispatch, peer)
+	endpoint.mu.Lock()
+	owner := endpoint.connections[connection.ConnectionID()].lease.ownerForEndpoint()
+	endpoint.mu.Unlock()
+	owner.mu.Lock()
+	owner.nextWireResponseID = 0
+	owner.mu.Unlock()
+
+	type readResult struct {
+		batch TCPReadBatch
+		err   error
+	}
+	first := make(chan readResult, 1)
+	go func() {
+		batch, err := endpoint.Read(context.Background(), connection)
+		first <- readResult{batch: batch, err: err}
+	}()
+	if err := <-endpointSendFrame(peer, endpointResponse(wire, 2, 0x5678)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-paused.closing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first read did not close the socket")
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	batch, err := endpoint.Read(canceled, connection)
+	if !errors.Is(err, context.Canceled) || len(batch.Responses) != 0 {
+		t.Fatalf("canceled read = %#v, %v", batch, err)
+	}
+	release()
+	result := <-first
+	if protocolErr := requireProtocolError(t, result.err, ErrorInvalidRange); protocolErr.Field != "wire_response_id" {
+		t.Fatalf("first read error = %v", result.err)
+	}
+	if len(result.batch.Responses) != 1 {
+		t.Fatalf("first read lost its frame: %#v", result.batch)
+	}
+	want := droppedTestFrame(0, 2, FunctionReadHoldingRegisters, TransactionActive, 1)
+	want.ConnectionID = connection.ConnectionID()
+	want.ReceivedTransportGeneration = connection.Generation()
+	want.ActiveTransportGeneration = connection.Generation()
+	requireDroppedBatch(t, result.batch, want)
 }
 
 func TestReconnectedSocketDoesNotInheritTransactionState(t *testing.T) {

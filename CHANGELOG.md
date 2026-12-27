@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- The diagnostic provenance of a dropped TCP frame keeps the received
+  transaction identifier, with its presence, and states whether that identifier
+  was `active`, `abandoned`, `retired`, of a `stale_generation`, or `unknown` on
+  receipt. While the request record is held, it also gives the requested unit
+  and function for comparison. The receive event of such a frame carries the
+  identifier. Which frames are dropped, and what completes a read, is unchanged.
+
 ### Fixed
 
 - RTU FC03/FC04 reads and register and coil writes skip a complete frame of

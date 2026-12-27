@@ -196,6 +196,16 @@ type DiagnosticFrameProvenance struct {
 	UnitID byte
 	// ReceivedFunction retains the received function byte, including its exception bit.
 	ReceivedFunction FunctionCode
+	// TransactionID is the received MBAP transaction identifier; zero is a valid value.
+	TransactionID uint16
+	// TransactionIDPresent reports that the frame carried TransactionID. An RTU frame carries none.
+	TransactionIDPresent bool
+	// TransactionDisposition is the state of TransactionID on receipt, or empty without one.
+	TransactionDisposition TransactionDisposition
+	// RequestedUnitID is the recorded request's unit, for comparison only; see RequestedFunction.
+	RequestedUnitID byte
+	// RequestedFunction is the recorded request's function; zero means that no request is recorded.
+	RequestedFunction FunctionCode
 }
 
 // WireProvenance binds a wire response to its immutable physical request.
@@ -312,6 +322,7 @@ type TCPConnectionOwner struct {
 	tombstones            map[uint16]ownedRequest
 	closingTombstone      *ownedRequest
 	earlyCompletions      map[uint64]uint16
+	retiredTransactions   *transactionSet
 	pendingFailures       []TCPReservation
 	generationAllocator   func() uint64
 	boundTransport        *TCPTransport
@@ -859,7 +870,7 @@ func (owner *TCPConnectionOwner) failAllExcept(
 			generation:        request.generation,
 			deadlineOffset:    request.deadlineOffset,
 		})
-		delete(owner.inFlight, transactionID)
+		owner.retireTransaction(request)
 	}
 	return failed
 }
@@ -875,7 +886,7 @@ func (owner *TCPConnectionOwner) failAll() []TCPReservation {
 			generation:        request.generation,
 			deadlineOffset:    request.deadlineOffset,
 		})
-		delete(owner.inFlight, transactionID)
+		owner.retireTransaction(request)
 	}
 	return failed
 }
@@ -1060,8 +1071,7 @@ func (owner *TCPConnectionOwner) loseTransport(
 	if owner.pool != nil {
 		owner.retired = true
 	}
-	owner.tombstones = make(map[uint16]ownedRequest)
-	owner.closingTombstone = nil
+	owner.discardTombstones()
 	owner.earlyCompletions = make(map[uint64]uint16)
 	return OwnerTransition{closeConnection: true, failed: failed}
 }
@@ -1092,15 +1102,13 @@ func (owner *TCPConnectionOwner) Correlate(
 		return owner.newDiagnosticFrame(generation, adu)
 	}
 	if owner.nextWireResponseID == 0 {
-		owner.closed = true
 		response, diagnosticErr := owner.newDiagnosticFrame(generation, adu)
-		return response, errors.Join(diagnosticErr, protocolError(
-			ErrorInvalidRange,
-			0,
-			0,
-			"wire_response_id",
-			-1,
-		))
+		owner.closed = true
+		exhausted := protocolError(ErrorInvalidRange, 0, 0, "wire_response_id", -1)
+		if diagnosticErr != nil {
+			return response, errors.Join(diagnosticErr, exhausted)
+		}
+		return response, &terminalFrameError{error: exhausted, frame: response}
 	}
 	request, active := owner.inFlight[adu.transactionID]
 	if active && !owner.closed {
@@ -1159,7 +1167,7 @@ func (owner *TCPConnectionOwner) correlateActive(
 	adu TCPADU,
 ) (WireResponse, error) {
 	decoded, decodeErr := validateOwnedResponse(*request, adu.pdu)
-	delete(owner.inFlight, request.transactionID)
+	owner.retireTransaction(request)
 	if decodeErr == nil {
 		return owner.newWireResponse(
 			WireSuccessfulData,
@@ -1305,6 +1313,7 @@ func (owner *TCPConnectionOwner) newDiagnosticFrame(
 	if len(adu.pdu) > 0 {
 		provenance.ReceivedFunction = FunctionCode(adu.pdu[0])
 	}
+	owner.describeTransaction(&provenance, adu)
 	return WireResponse{
 		owner:             owner,
 		outcome:           WireDroppedUncorrelated,
@@ -1343,8 +1352,7 @@ func (owner *TCPConnectionOwner) Close() {
 	failed := owner.failAll()
 	owner.closed = true
 	owner.pendingFailures = append(owner.pendingFailures, failed...)
-	owner.tombstones = make(map[uint16]ownedRequest)
-	owner.closingTombstone = nil
+	owner.discardTombstones()
 	owner.earlyCompletions = make(map[uint64]uint16)
 	owner.boundTransport = nil
 	owner.mu.Unlock()
@@ -1364,8 +1372,7 @@ func (owner *TCPConnectionOwner) retire() {
 	owner.retired = true
 	owner.closed = true
 	owner.pendingFailures = append(owner.pendingFailures, owner.failAll()...)
-	owner.tombstones = make(map[uint16]ownedRequest)
-	owner.closingTombstone = nil
+	owner.discardTombstones()
 	owner.earlyCompletions = make(map[uint64]uint16)
 	owner.mu.Unlock()
 	if transport != nil {
@@ -1422,8 +1429,8 @@ func (owner *TCPConnectionOwner) Reconnect() uint64 {
 	owner.closed = false
 	owner.nextTransactionID = 0
 	owner.inFlight = make(map[uint16]*ownedRequest)
-	owner.tombstones = make(map[uint16]ownedRequest)
-	owner.closingTombstone = nil
+	owner.discardTombstones()
 	owner.earlyCompletions = make(map[uint64]uint16)
+	owner.retiredTransactions = nil
 	return owner.generation
 }

@@ -229,6 +229,47 @@ func TestDroppedFrameReportsTransactionsOfClosedOwner(t *testing.T) {
 	}
 }
 
+func TestDroppedFrameReportsAbandonedTransactionAfterCleanup(t *testing.T) {
+	cleanups := map[string]func(*TCPConnectionOwner){
+		"close":  (*TCPConnectionOwner).Close,
+		"retire": (*TCPConnectionOwner).retire,
+		"transport loss": func(owner *TCPConnectionOwner) {
+			owner.loseTransport(nil)
+		},
+	}
+	for name, cleanup := range cleanups {
+		t.Run(name, func(t *testing.T) {
+			owner := newTestConnectionOwner(t, 2, 1)
+			held := waitingTestReservation(t, owner, 3)
+			if err := owner.AbandonResponseWait(held, AbandonCancellation); err != nil {
+				t.Fatal(err)
+			}
+			closing := waitingTestReservation(t, owner, 5)
+			// The tombstone table is full, so this one is held apart.
+			_, err := owner.AbandonAfterWrite(closing, AbandonTimeout)
+			_ = requireProtocolError(t, err, ErrorInvalidRange)
+			cleanup(owner)
+			for _, transactionID := range []uint16{
+				held.TransactionID(), closing.TransactionID(),
+			} {
+				requireDroppedFrame(
+					t,
+					correlateTestReply(t, owner, transactionID, 3,
+						FunctionReadHoldingRegisters),
+					droppedTestFrame(transactionID, 3, FunctionReadHoldingRegisters,
+						TransactionRetired, 0),
+				)
+			}
+			requireDroppedFrame(
+				t,
+				correlateTestReply(t, owner, 7, 3, FunctionReadHoldingRegisters),
+				droppedTestFrame(7, 3, FunctionReadHoldingRegisters,
+					TransactionUnknown, 0),
+			)
+		})
+	}
+}
+
 func TestDroppedFrameSeparatesUnsentAndEarlyTransactions(t *testing.T) {
 	owner := newTestConnectionOwner(t, 2, 1)
 	request, _ := NewReadRegistersRequest(FunctionReadHoldingRegisters, 0, 1)
@@ -469,6 +510,69 @@ func TestReceiveBatchReportsDroppedTransactionState(t *testing.T) {
 		t.Fatalf("expired transaction = %#v", batch)
 	}
 	deliver(second, 0x2222)
+}
+
+func TestReceiveBatchKeepsFrameThatExhaustsWireIdentity(t *testing.T) {
+	sink := &recordingTCPEventSink{}
+	endpoint, err := NewTCPEndpoint(endpointConfigForTest(&virtualTCPClock{}, sink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = endpoint.Close() }()
+	client, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	connection, err := endpoint.openTestConnection(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := endpoint.EnqueueRead(
+		endpointPlan(t, connection, 20*time.Second, 1, 10),
+	); err != nil {
+		t.Fatal(err)
+	}
+	dispatch, ok := endpoint.Dispatch()
+	if !ok {
+		t.Fatal("dispatch missing")
+	}
+	wire := endpointWriteOne(t, endpoint, dispatch, peer)
+	endpoint.mu.Lock()
+	live, ok := endpoint.connectionLocked(connection)
+	endpoint.mu.Unlock()
+	if !ok {
+		t.Fatal("connection missing")
+	}
+	owner := live.lease.ownerForEndpoint()
+	owner.mu.Lock()
+	owner.nextWireResponseID = 0
+	owner.mu.Unlock()
+
+	batch, readErr := readTestBatch(
+		t, endpoint, connection, peer, endpointResponse(wire, 2, 0x5678),
+	)
+	var protocolErr *ProtocolError
+	if !errors.As(readErr, &protocolErr) || protocolErr.Field != "wire_response_id" {
+		t.Fatalf("read error = %v", readErr)
+	}
+	want := droppedTestFrame(0, 2, FunctionReadHoldingRegisters, TransactionActive, 1)
+	want.ConnectionID = connection.ConnectionID()
+	want.ReceivedTransportGeneration = connection.Generation()
+	want.ActiveTransportGeneration = connection.Generation()
+	requireDroppedBatch(t, batch, want)
+	received := 0
+	for _, event := range sink.snapshot() {
+		if event.Kind != TCPEventResponseReceive {
+			continue
+		}
+		received++
+		if event.DiagnosticFrameID != batch.Responses[0].DiagnosticFrameID() ||
+			event.WireOutcome != WireDroppedUncorrelated ||
+			event.RequestID != 0 || event.PhysicalRequestID != 0 {
+			t.Fatalf("receive event = %#v", event)
+		}
+	}
+	if received != 1 || !owner.Closed() {
+		t.Fatalf("receive events = %d, closed = %t", received, owner.Closed())
+	}
 }
 
 func TestReconnectedSocketDoesNotInheritTransactionState(t *testing.T) {

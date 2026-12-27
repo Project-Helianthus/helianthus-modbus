@@ -323,6 +323,7 @@ type TCPConnectionOwner struct {
 	closingTombstone      *ownedRequest
 	earlyCompletions      map[uint64]uint16
 	retiredTransactions   *transactionSet
+	terminalFrame         *WireResponse
 	pendingFailures       []TCPReservation
 	generationAllocator   func() uint64
 	boundTransport        *TCPTransport
@@ -1071,8 +1072,7 @@ func (owner *TCPConnectionOwner) loseTransport(
 	if owner.pool != nil {
 		owner.retired = true
 	}
-	owner.tombstones = make(map[uint16]ownedRequest)
-	owner.closingTombstone = nil
+	owner.discardTombstones()
 	owner.earlyCompletions = make(map[uint64]uint16)
 	return OwnerTransition{closeConnection: true, failed: failed}
 }
@@ -1105,6 +1105,9 @@ func (owner *TCPConnectionOwner) Correlate(
 	if owner.nextWireResponseID == 0 {
 		response, diagnosticErr := owner.newDiagnosticFrame(generation, adu)
 		owner.closed = true
+		if diagnosticErr == nil {
+			owner.terminalFrame = &response
+		}
 		return response, errors.Join(diagnosticErr, protocolError(
 			ErrorInvalidRange,
 			0,
@@ -1355,8 +1358,7 @@ func (owner *TCPConnectionOwner) Close() {
 	failed := owner.failAll()
 	owner.closed = true
 	owner.pendingFailures = append(owner.pendingFailures, failed...)
-	owner.tombstones = make(map[uint16]ownedRequest)
-	owner.closingTombstone = nil
+	owner.discardTombstones()
 	owner.earlyCompletions = make(map[uint64]uint16)
 	owner.boundTransport = nil
 	owner.mu.Unlock()
@@ -1376,8 +1378,7 @@ func (owner *TCPConnectionOwner) retire() {
 	owner.retired = true
 	owner.closed = true
 	owner.pendingFailures = append(owner.pendingFailures, owner.failAll()...)
-	owner.tombstones = make(map[uint16]ownedRequest)
-	owner.closingTombstone = nil
+	owner.discardTombstones()
 	owner.earlyCompletions = make(map[uint64]uint16)
 	owner.mu.Unlock()
 	if transport != nil {
@@ -1434,9 +1435,9 @@ func (owner *TCPConnectionOwner) Reconnect() uint64 {
 	owner.closed = false
 	owner.nextTransactionID = 0
 	owner.inFlight = make(map[uint16]*ownedRequest)
-	owner.tombstones = make(map[uint16]ownedRequest)
-	owner.closingTombstone = nil
+	owner.discardTombstones()
 	owner.earlyCompletions = make(map[uint64]uint16)
 	owner.retiredTransactions = nil
+	owner.terminalFrame = nil
 	return owner.generation
 }

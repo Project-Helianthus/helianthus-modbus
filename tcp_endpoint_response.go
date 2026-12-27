@@ -32,15 +32,44 @@ type transactionSet [1 << 16 / 64]uint64
 // retireTransaction ends an in-flight request. The identifier of a request that
 // was never written is not recorded.
 func (owner *TCPConnectionOwner) retireTransaction(request *ownedRequest) {
-	transactionID := request.transactionID
-	delete(owner.inFlight, transactionID)
-	if request.state == requestReserved {
-		return
+	delete(owner.inFlight, request.transactionID)
+	if request.state != requestReserved {
+		owner.recordRetired(request.transactionID)
 	}
+}
+
+func (owner *TCPConnectionOwner) recordRetired(transactionID uint16) {
 	if owner.retiredTransactions == nil {
 		owner.retiredTransactions = new(transactionSet)
 	}
 	owner.retiredTransactions[transactionID/64] |= 1 << (transactionID % 64)
+}
+
+// discardTombstones drops the abandoned requests of a connection that ends.
+// Their identifiers stay recorded as retired for a frame that was already read.
+func (owner *TCPConnectionOwner) discardTombstones() {
+	for transactionID := range owner.tombstones {
+		owner.recordRetired(transactionID)
+	}
+	if owner.closingTombstone != nil {
+		owner.recordRetired(owner.closingTombstone.transactionID)
+	}
+	owner.tombstones = make(map[uint16]ownedRequest)
+	owner.closingTombstone = nil
+}
+
+// appendTerminalFrame adds, once, the frame whose examination used up the wire
+// response identifiers. The transport ends on that error without returning it.
+func (owner *TCPConnectionOwner) appendTerminalFrame(
+	responses []WireResponse,
+) []WireResponse {
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if owner.terminalFrame != nil {
+		responses = append(responses, *owner.terminalFrame)
+		owner.terminalFrame = nil
+	}
+	return responses
 }
 
 func (owner *TCPConnectionOwner) describeTransaction(
@@ -187,7 +216,7 @@ func (endpoint *TCPEndpoint) Read(
 	for {
 		currentResponses, currentTransition, currentAbandoned, currentErr :=
 			connection.transport.readResponsesUntil(ctx, deadline)
-		responses = append(responses, currentResponses...)
+		responses = owner.appendTerminalFrame(append(responses, currentResponses...))
 		transition = mergeOwnerTransitions(transition, currentTransition)
 		if !errors.Is(currentErr, errReadDeadlineRearmed) {
 			abandoned = append(abandoned, currentAbandoned...)

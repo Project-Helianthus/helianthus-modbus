@@ -284,6 +284,28 @@ timeout tombstones only the transmitted transaction. Other safe in-flight
 transactions continue on the socket, and a late matching frame remains
 request-bound diagnostic evidence without becoming deliverable.
 
+A TCP frame that matches no request is dropped as `dropped_uncorrelated`. Its
+`DiagnosticProvenance` keeps the received transaction identifier in
+`TransactionID`. `TransactionIDPresent` separates a received zero from an absent
+identifier. `TransactionDisposition` is the state of that identifier when the
+frame was examined:
+
+- `active`: a request on this connection still waits for its reply;
+- `abandoned`: the request timed out or was cancelled after its write, and its
+  record is still held;
+- `retired`: the request was completed or ended with its connection;
+- `stale_generation`: the frame belongs to another transport generation, so its
+  identifier is not looked up;
+- `unknown`: this generation has no record of a sent request.
+
+When the request record is still held, `RequestedUnitID` and
+`RequestedFunction` give the values to compare with the received ones; a zero
+`RequestedFunction` means that there is no record. The transport does not know
+whether the server treats the unit as significant, so it reports a different
+unit and does not call it a conflict. A dropped frame completes no read, creates
+no view, and carries no physical request identity. An `active` request keeps
+waiting, and its later matching reply is delivered.
+
 Retryable read and Device Identification state remains endpoint-owned and
 bounded while moving between socket generations. Device Identification retry
 restarts at the initial cursor and discards every partial aggregate from the

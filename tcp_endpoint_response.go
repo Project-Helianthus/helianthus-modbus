@@ -8,6 +8,86 @@ import (
 	"time"
 )
 
+// TransactionDisposition is the state that a received transaction identifier
+// had on its connection when the transport examined the frame. It never binds
+// the frame to a request, and a later change does not alter it.
+type TransactionDisposition string
+
+const (
+	// TransactionActive names a request in flight whose write was invoked and whose reply is awaited.
+	TransactionActive TransactionDisposition = "active"
+	// TransactionAbandoned names a request given up after its write, whose record is still held.
+	TransactionAbandoned TransactionDisposition = "abandoned"
+	// TransactionRetired names a request that was completed or ended with its connection.
+	TransactionRetired TransactionDisposition = "retired"
+	// TransactionStaleGeneration marks a frame of another generation; its identifier is not looked up.
+	TransactionStaleGeneration TransactionDisposition = "stale_generation"
+	// TransactionUnknown means that this generation has no record of a sent request.
+	TransactionUnknown TransactionDisposition = "unknown"
+)
+
+// transactionSet holds one bit for each transaction identifier.
+type transactionSet [1 << 16 / 64]uint64
+
+// retireTransaction ends an in-flight request. The identifier of a request that
+// was never written is not recorded.
+func (owner *TCPConnectionOwner) retireTransaction(request *ownedRequest) {
+	transactionID := request.transactionID
+	delete(owner.inFlight, transactionID)
+	if request.state == requestReserved {
+		return
+	}
+	if owner.retiredTransactions == nil {
+		owner.retiredTransactions = new(transactionSet)
+	}
+	owner.retiredTransactions[transactionID/64] |= 1 << (transactionID % 64)
+}
+
+func (owner *TCPConnectionOwner) describeTransaction(
+	provenance *DiagnosticFrameProvenance,
+	adu TCPADU,
+) {
+	if len(adu.raw) == 0 {
+		return
+	}
+	provenance.TransactionID = adu.transactionID
+	provenance.TransactionIDPresent = true
+	if provenance.ReceivedTransportGeneration != owner.generation {
+		provenance.TransactionDisposition = TransactionStaleGeneration
+		return
+	}
+	disposition, request := owner.recordedTransaction(adu.transactionID)
+	provenance.TransactionDisposition = disposition
+	if request != nil {
+		provenance.RequestedUnitID = request.unitID
+		provenance.RequestedFunction = request.function
+	}
+}
+
+func (owner *TCPConnectionOwner) recordedTransaction(
+	transactionID uint16,
+) (TransactionDisposition, *ownedRequest) {
+	request := owner.inFlight[transactionID]
+	if request != nil && request.state != requestReserved {
+		if owner.closed {
+			return TransactionRetired, request
+		}
+		return TransactionActive, request
+	}
+	if tombstone, ok := owner.tombstones[transactionID]; ok {
+		return TransactionAbandoned, &tombstone
+	}
+	closing := owner.closingTombstone
+	if closing != nil && closing.transactionID == transactionID {
+		return TransactionAbandoned, closing
+	}
+	retired := owner.retiredTransactions
+	if retired != nil && retired[transactionID/64]&(1<<(transactionID%64)) != 0 {
+		return TransactionRetired, nil
+	}
+	return TransactionUnknown, nil
+}
+
 // Read receives and correlates frames for one live connection under bounded deadlines.
 // Successful views and frame evidence may accompany an error; callers must retain those partial
 // results. Event-sink reentry and invalid handles are rejected.
@@ -184,6 +264,7 @@ func (endpoint *TCPEndpoint) Read(
 			UnitID:              unitID,
 			WireResponseID:      response.WireResponseID(),
 			DiagnosticFrameID:   response.DiagnosticFrameID(),
+			TransactionID:       diagnostic.TransactionID,
 			RequestedFunction:   provenance.RequestedFunction,
 			ReceivedFunction:    receivedFunction,
 			LogicalTable:        provenance.Table,
@@ -195,8 +276,7 @@ func (endpoint *TCPEndpoint) Read(
 		if request != nil {
 			requestFields := endpoint.requestEventFields(request)
 			requestFields.WireResponseID = response.WireResponseID()
-			requestFields.DiagnosticFrameID =
-				response.DiagnosticFrameID()
+			requestFields.DiagnosticFrameID = response.DiagnosticFrameID()
 			requestFields.ReceivedFunction =
 				provenance.ReceivedFunction
 			requestFields.RawADUHex =

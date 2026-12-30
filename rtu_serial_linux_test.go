@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -202,4 +203,127 @@ func TestRTUSerialLinuxPTYChunkedReadFrames(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestRTUSerialLinuxPTYRegisterObservation(t *testing.T) {
+	for _, pause := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pause=%t", pause), func(t *testing.T) {
+			peer, path := linuxTestPTY(t)
+			serial := linuxTestSerial(t, path)
+			backend := serial.backend.(*linuxRTUSerialBackend)
+			words := make([]uint16, 29)
+			for i := range words {
+				words[i] = uint16(i + 10)
+			}
+			const unit = 17
+			request, err := NewReadRegistersRequest(FunctionReadHoldingRegisters, 23, uint16(len(words)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			requestADU, err := EncodeRTUReadADU(unit, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frame := productionReadResponse(t, unit, request, words)
+			stream := &linuxPTYRegisterPeer{RTUSerialStream: serial, peer: peer, request: requestADU, reply: frame}
+			endpoint := chunkedReadEndpoint(t, stream, 0)
+			var pausedFor time.Duration
+			queuedAfterObservation := -1
+			serial.now = func() time.Time {
+				// Sample before pausing the consumer of the first observation
+				// that includes reply data beyond the validated header.
+				observed := time.Now()
+				if stream.queued && queuedAfterObservation == -1 {
+					available, err := linuxPTYReadable(backend.file)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if available < len(frame)-3 {
+						queuedAfterObservation = available
+						if pause {
+							time.Sleep(endpoint.timing.readInterCharacter + time.Millisecond)
+						}
+						pausedFor = time.Since(observed)
+					}
+				}
+				return observed
+			}
+			response, ev, err := endpoint.Read(context.Background(), unit, request)
+			t.Logf("PTY readable bytes before read=%d after first body observation=%d, allowance=%s consumer pause=%s",
+				len(frame), queuedAfterObservation, endpoint.timing.readInterCharacter, pausedFor)
+			if err != nil || !ev.Current || !ev.IntegrityValid || endpoint.fenced ||
+				!bytes.Equal(ev.ResponseADU, frame) || !slices.Equal(response.Words, words) {
+				t.Fatalf("read = %v, evidence bytes = %d, outcome = %s", err, len(ev.ResponseADU), ev.TerminalOutcome)
+			}
+			if stream.writes != 1 || queuedAfterObservation < 0 {
+				t.Fatalf("expected one write and a body observation, got %d writes and %d queued bytes", stream.writes, queuedAfterObservation)
+			}
+			if pause && (queuedAfterObservation != 0 || pausedFor <= endpoint.timing.readInterCharacter) {
+				t.Fatal("expected the entire remaining body to be observed before the pause")
+			}
+		})
+	}
+}
+
+type linuxPTYRegisterPeer struct {
+	*RTUSerialStream
+	peer           *os.File
+	request, reply []byte
+	writes         int
+	queued         bool
+}
+
+func (stream *linuxPTYRegisterPeer) WriteRTU(ctx context.Context, frame []byte) (int, error) {
+	stream.writes++
+	n, err := stream.RTUSerialStream.WriteRTU(ctx, frame)
+	if err != nil {
+		return n, err
+	}
+	deadline := time.Now().Add(time.Second)
+	if err := stream.peer.SetDeadline(deadline); err != nil {
+		return n, err
+	}
+	request := make([]byte, len(stream.request))
+	if _, err := io.ReadFull(stream.peer, request); err != nil {
+		return n, err
+	}
+	if !bytes.Equal(request, stream.request) {
+		return n, fmt.Errorf("PTY request = %x, want %x", request, stream.request)
+	}
+	if written, err := stream.peer.Write(stream.reply); err != nil || written != len(stream.reply) {
+		if err != nil {
+			return n, err
+		}
+		return n, io.ErrShortWrite
+	}
+	for time.Now().Before(deadline) {
+		available, err := linuxPTYReadable(stream.backend.(*linuxRTUSerialBackend).file)
+		if err != nil {
+			return n, err
+		}
+		if available == len(stream.reply) {
+			stream.queued = true
+			return n, nil
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return n, errors.New("PTY did not report the complete reply readable")
+}
+
+func linuxPTYReadable(file *os.File) (int, error) {
+	conn, err := file.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var count int32
+	var errno syscall.Errno
+	if err := conn.Control(func(fd uintptr) {
+		_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TIOCINQ, uintptr(unsafe.Pointer(&count)))
+	}); err != nil {
+		return 0, err
+	}
+	if errno != 0 {
+		return 0, errno
+	}
+	return int(count), nil
 }

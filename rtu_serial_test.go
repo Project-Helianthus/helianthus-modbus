@@ -1,9 +1,11 @@
 package modbus
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -141,6 +143,147 @@ func TestRTUSerialStreamShortWriteQuarantinesPrivateFunctionSession(t *testing.T
 	}
 }
 
+func TestRegisterReadSerialObservations(t *testing.T) {
+	for _, tc := range []struct {
+		name, field string
+		function    FunctionCode
+		unit        byte
+	}{
+		{"continuous", "", FunctionReadHoldingRegisters, 7},
+		{"consumer pause", "", FunctionReadInputRegisters, 11},
+		{"separate timely observation", "", FunctionReadInputRegisters, 7},
+		{"separate late observation", "rtu_inter_character_gap", FunctionReadHoldingRegisters, 11},
+		{"wrong byte count", "byte_count", FunctionReadInputRegisters, 7},
+		{"wrong CRC", "crc16", FunctionReadInputRegisters, 11},
+		{"truncated", "rtu_read_response_length", FunctionReadHoldingRegisters, 7},
+		{"trailing byte", "rtu_read_response_length", FunctionReadInputRegisters, 7},
+		{"cancel after observation", "", FunctionReadHoldingRegisters, 11},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			address, quantity := uint16(9), uint16(29)
+			if tc.function == FunctionReadHoldingRegisters {
+				address, quantity = 0x1227, 17
+			}
+			words := make([]uint16, quantity)
+			for i := range words {
+				words[i] = uint16(2*i + int(tc.unit))
+			}
+			request, err := NewReadRegistersRequest(tc.function, address, quantity)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requestADU := rtuTestFrame(tc.unit, byte(tc.function), byte(address>>8), byte(address), byte(quantity>>8), byte(quantity))
+			backend := &serialObservationBackend{now: time.Unix(1, 0), reply: productionReadResponse(t, tc.unit, request, words)}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var wantEvidence []byte
+			switch tc.name {
+			case "consumer pause":
+				backend.afterBody = func() { backend.now = backend.now.Add(rtuHostInterCharacter + time.Nanosecond) }
+			case "separate timely observation":
+				backend.splitBody = true
+				backend.afterBody = func() { backend.now = backend.now.Add(time.Millisecond) }
+			case "separate late observation":
+				backend.splitBody = true
+				backend.afterBody = func() { backend.now = backend.now.Add(rtuHostInterCharacter + time.Nanosecond) }
+			case "wrong byte count":
+				backend.reply[2]--
+				wantEvidence = backend.reply[:3]
+			case "wrong CRC":
+				backend.reply[len(backend.reply)-1] ^= 1
+			case "truncated":
+				backend.reply = backend.reply[:len(backend.reply)-1]
+			case "trailing byte":
+				backend.reply = append(backend.reply, 0x5a)
+			case "cancel after observation":
+				backend.afterBody = cancel
+			}
+			stream, err := newRTUSerialStream(backend, backend.sample)
+			if err != nil {
+				t.Fatal(err)
+			}
+			endpoint := chunkedReadEndpoint(t, stream, 0)
+			response, ev, err := endpoint.Read(ctx, tc.unit, request)
+			if len(backend.writes) != 1 || !bytes.Equal(backend.writes[0], requestADU) {
+				t.Fatalf("writes = %x, want one request %x", backend.writes, requestADU)
+			}
+			if tc.field == "" && tc.name != "cancel after observation" {
+				if err != nil || !ev.Current || !ev.IntegrityValid || endpoint.fenced || !slices.Equal(response.Words, words) {
+					t.Fatalf("read = %v, evidence bytes = %d, outcome = %s", err, len(ev.ResponseADU), ev.TerminalOutcome)
+				}
+			} else {
+				if tc.name == "cancel after observation" {
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("read = %v, want cancellation", err)
+					}
+				} else {
+					var protocol *ProtocolError
+					if !errors.As(err, &protocol) || protocol.Field != tc.field {
+						t.Fatalf("read = %v, want %s", err, tc.field)
+					}
+				}
+				if ev.Current || ev.IntegrityValid || !endpoint.fenced || ev.TerminalOutcome != "transport_fault" {
+					t.Fatalf("read fault did not fence: %+v", ev)
+				}
+			}
+			if wantEvidence == nil {
+				wantEvidence = backend.reply
+			}
+			if !bytes.Equal(ev.ResponseADU, wantEvidence) {
+				t.Fatalf("evidence bytes = %d, want %d", len(ev.ResponseADU), len(wantEvidence))
+			}
+			if backend.read != len(wantEvidence) {
+				t.Fatalf("consumed %d bytes, want %d", backend.read, len(wantEvidence))
+			}
+			wantBodyCapacity := 2*len(words) + 2 // register bytes and CRC, excluding the header
+			if tc.name == "wrong byte count" {
+				wantBodyCapacity = 0
+			}
+			if backend.bodyCapacity != wantBodyCapacity {
+				t.Fatalf("first body read capacity = %d, want %d", backend.bodyCapacity, wantBodyCapacity)
+			}
+		})
+	}
+}
+
+type serialObservationBackend struct {
+	fakeRTUSerialBackend
+	now          time.Time
+	reply        []byte
+	read         int
+	bodyCapacity int
+	splitBody    bool
+	afterBody    func()
+}
+
+func (backend *serialObservationBackend) receive(ctx context.Context, data []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if len(backend.writes) == 0 || backend.read == len(backend.reply) {
+		backend.now = backend.now.Add(rtuHostInterCharacter)
+		return 0, context.DeadlineExceeded
+	}
+	if backend.read == 3 {
+		backend.bodyCapacity = len(data)
+		if backend.splitBody {
+			data = data[:1]
+		}
+	}
+	n := copy(data, backend.reply[backend.read:])
+	backend.read += n
+	return n, nil
+}
+
+func (backend *serialObservationBackend) sample() time.Time {
+	now := backend.now
+	if backend.read > 3 && backend.afterBody != nil {
+		backend.afterBody()
+		backend.afterBody = nil
+	}
+	return now
+}
+
 type serialRead struct {
 	value byte
 	err   error
@@ -156,13 +299,17 @@ type fakeRTUSerialBackend struct {
 	closes    int
 }
 
-func (backend *fakeRTUSerialBackend) ReceiveByte(ctx context.Context) (byte, error) {
+func (backend *fakeRTUSerialBackend) receive(ctx context.Context, data []byte) (int, error) {
 	backend.mu.Lock()
 	if len(backend.reads) != 0 {
 		read := backend.reads[0]
 		backend.reads = backend.reads[1:]
 		backend.mu.Unlock()
-		return read.value, read.err
+		if read.err != nil {
+			return 0, read.err
+		}
+		data[0] = read.value
+		return 1, nil
 	}
 	block := backend.readBlock
 	backend.mu.Unlock()

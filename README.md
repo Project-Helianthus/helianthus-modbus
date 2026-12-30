@@ -105,6 +105,16 @@ the host has received, so a host that delivers them late can make a busy line
 look idle. A frame that another initiator sends to the same unit cannot be told
 from that unit's answer.
 
+After Linux serial input delivers a valid header for an addressed FC03 or
+FC04 read reply, each host read can take up to the number of bytes still
+needed for that reply. Bytes returned together share one host receipt offset,
+so processing those bytes later does not create a gap inside that observation.
+The host allowance still applies between separate observations, and a
+separate read checks for trailing bytes through the inter-frame interval.
+On a fault, the response evidence retains every byte consumed by that read.
+These offsets describe host reads. The host cannot recover physical byte
+spacing from a single read or determine why two separate reads were late.
+
 `ExchangeActivationEcho` is a separate opt-in on that endpoint. The caller
 supplies opaque greeting, confirmation, and refusal sequences, an upstream
 admission consulted before each echo, and bounds for the number of echoes,

@@ -43,14 +43,14 @@ func supportedRTUSerialBaud(baud uint32) bool {
 }
 
 type rtuSerialBackend interface {
-	ReceiveByte(context.Context) (byte, error)
+	receive(context.Context, []byte) (int, error)
 	Write(context.Context, []byte) (int, error)
 	Close() error
 }
 
 // RTUSerialStream is a generic, bidirectional RTUByteStream backed by one
-// configured serial endpoint. It preserves byte timing and leaves all PDU
-// interpretation and operation admission to higher layers.
+// configured serial endpoint. It reports host receipt offsets and leaves all
+// PDU interpretation and operation admission to higher layers.
 type RTUSerialStream struct {
 	backend  rtuSerialBackend
 	now      func() time.Time
@@ -68,8 +68,16 @@ func newRTUSerialStream(backend rtuSerialBackend, now func() time.Time) (*RTUSer
 	return &RTUSerialStream{backend: backend, now: now, started: started}, nil
 }
 
-// ReadRTUByte receives one byte and records its monotonic offset from opening.
+// ReadRTUByte receives one byte and records its host receipt offset from opening.
 func (stream *RTUSerialStream) ReadRTUByte(ctx context.Context) (byte, time.Duration, error) {
+	var data [1]byte
+	_, offset, err := stream.readRTUChunk(ctx, data[:])
+	return data[0], offset, err
+}
+
+// readRTUChunk timestamps the bytes returned by one host read together. It
+// does not measure spacing within that read or buffer bytes past data.
+func (stream *RTUSerialStream) readRTUChunk(ctx context.Context, data []byte) (int, time.Duration, error) {
 	if stream == nil || ctx == nil {
 		return 0, 0, errRTUSessionState
 	}
@@ -83,8 +91,8 @@ func (stream *RTUSerialStream) ReadRTUByte(ctx context.Context) (byte, time.Dura
 	if closed {
 		return 0, stream.RTUOffset(), io.ErrClosedPipe
 	}
-	value, err := backend.ReceiveByte(ctx)
-	return value, stream.RTUOffset(), err
+	n, err := backend.receive(ctx, data)
+	return n, stream.RTUOffset(), err
 }
 
 // WriteRTU writes opaque bytes exactly as supplied. Short writes are returned

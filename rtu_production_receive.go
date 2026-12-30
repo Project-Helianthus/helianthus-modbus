@@ -108,35 +108,64 @@ func (e *RTUProductionEndpoint) collectAcceptedFrame(
 	length func([]byte) (int, error),
 ) ([]byte, time.Duration, time.Time, error) {
 	raw := []byte(nil)
-	receiptWall := time.Time{}
+	receiptWall := time.Now()
 	expectedLength := 0
-	value, offset := first.value, first.offset
+	var buffer [MaxRTUADUSize]byte
+	buffer[0] = first.value
+	observed, offset := buffer[:1], first.offset
+	var readErr error
 	for {
-		raw = append(raw, value)
-		if receiptWall.IsZero() {
-			receiptWall = time.Now()
+		for i, value := range observed {
+			raw = append(raw, value)
+			var err error
+			expectedLength, err = length(raw)
+			if err != nil {
+				return append(raw, observed[i+1:]...), offset, receiptWall, err
+			}
+			if err := decoder.FeedByte(offset, value); err != nil {
+				// The rest of this observation has already been consumed.
+				return append(raw, observed[i+1:]...), offset, receiptWall, err
+			}
 		}
-		var err error
-		expectedLength, err = length(raw)
-		if err != nil {
-			return raw, offset, receiptWall, err
-		}
-		if err := decoder.FeedByte(offset, value); err != nil {
-			return raw, offset, receiptWall, err
-		}
-		gap := e.timing.readInterCharacter
-		if expectedLength != 0 && len(raw) == expectedLength {
-			gap = e.timing.InterFrame()
-		}
-		readCtx, cancelRead := context.WithTimeout(deadline, gap)
-		var readErr error
-		value, offset, readErr = e.stream.ReadRTUByte(readCtx)
-		cancelRead()
 		if readErr != nil {
 			frame, err := finishAcceptedFrame(decoder, function, raw, offset, expectedLength, deadline, readErr)
 			return frame, offset, receiptWall, err
 		}
+		gap := e.timing.readInterCharacter
+		size := 1
+		if expectedLength != 0 && len(raw) == expectedLength {
+			gap = e.timing.InterFrame()
+		} else if expectedLength > len(raw) && registerReadBody(function, raw) {
+			// Only a validated normal read header can authorize a chunk.
+			// Leave the trailing-byte check to the separate inter-frame read.
+			size = expectedLength - len(raw)
+		}
+		readCtx, cancelRead := context.WithTimeout(deadline, gap)
+		observed, offset, readErr = readAcceptedObservation(readCtx, e.stream, buffer[:size])
+		cancelRead()
 	}
+}
+
+func registerReadBody(function FunctionCode, raw []byte) bool {
+	return (function == FunctionReadHoldingRegisters || function == FunctionReadInputRegisters) &&
+		len(raw) >= 3 && raw[1] == byte(function)
+}
+
+func readAcceptedObservation(ctx context.Context, stream RTUByteStream, buffer []byte) ([]byte, time.Duration, error) {
+	if len(buffer) > 1 {
+		if serial, ok := stream.(interface {
+			readRTUChunk(context.Context, []byte) (int, time.Duration, error)
+		}); ok {
+			n, offset, err := serial.readRTUChunk(ctx, buffer)
+			return buffer[:n], offset, err
+		}
+	}
+	value, offset, err := stream.ReadRTUByte(ctx)
+	if err != nil {
+		return nil, offset, err
+	}
+	buffer[0] = value
+	return buffer[:1], offset, nil
 }
 
 func finishAcceptedFrame(

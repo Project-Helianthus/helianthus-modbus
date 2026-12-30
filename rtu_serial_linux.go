@@ -99,19 +99,18 @@ func rtuSerialLinuxSpeed(baud uint32) (uint32, bool) {
 	}
 }
 
-// ReceiveByte waits for one serial byte using bounded polling and returns context or backend
-// errors.
-func (backend *linuxRTUSerialBackend) ReceiveByte(ctx context.Context) (byte, error) {
-	var buffer [1]byte
+// receive waits for readable bytes using bounded polling. It returns after
+// the first read with data, even when the caller's buffer is only partly filled.
+func (backend *linuxRTUSerialBackend) receive(ctx context.Context, buffer []byte) (int, error) {
 	for {
 		if err := setRTUSerialDeadline(ctx, backend.file.SetReadDeadline); err != nil {
 			return 0, err
 		}
-		n, err := backend.file.Read(buffer[:])
-		if err == nil && n == 1 {
-			return buffer[0], nil
+		n, err := backend.file.Read(buffer)
+		if n != 0 {
+			return n, err
 		}
-		if err == nil && n == 0 {
+		if err == nil {
 			if err := waitRTUSerialIdle(ctx); err != nil {
 				return 0, err
 			}

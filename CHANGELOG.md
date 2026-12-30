@@ -17,6 +17,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Linux serial reads use one host receipt offset for bytes returned together
+  after a valid addressed FC03/FC04 reply header. A consumer pause within that
+  observation no longer creates a frame gap. The reply length bounds each
+  read, and gaps between separate observations still use the host allowance.
 - RTU FC03/FC04 reads and register and coil writes skip a complete frame of
   another unit and keep waiting for their answer, inside the same response
   timeout. The request is sent only on an idle line; a byte of the addressed
